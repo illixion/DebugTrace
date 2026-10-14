@@ -95,6 +95,13 @@ text and locations are personal.
   ([inspecting-a-running-app.md](inspecting-a-running-app.md)). Each is its own `DebugApprovalRequest.Purpose`;
   allowing one says nothing about the others, and a decline of the latter two does not count toward the
   silence offer.
+- **Scripted captures on your own Mac:** `DEBUGTRACE_SCREEN_CAPTURE=allow` in the launch environment
+  skips the screen-capture prompt (only that one), so a test harness can take screenshots with nobody at
+  the keyboard. It is honoured only by a **loopback** server in a **macOS** app, where the app and every
+  client already run on the Mac whose environment chose it; on iOS/visionOS (loopback is reachable by
+  other apps) and for a network-bound server it is ignored, and the server logs that it was. Don't work
+  around the prompt by registering an image endpoint without `sensitivity: .screenCapture`: that hides
+  the capture from the person at the device everywhere, not just on your Mac.
 - **Loopback is not exempt:** on iOS, other apps on the same device can reach 127.0.0.1.
 - **Browsers are refused.** Any non-GET request carrying `Origin` gets a 403, so a web page
   can't POST commands through the user's browser. No CORS headers are sent. The old server

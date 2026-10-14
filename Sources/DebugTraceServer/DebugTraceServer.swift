@@ -242,6 +242,11 @@ public final class DebugTraceServer {
         if DebugTrace.privacy != .release {
             for endpoint in DebugScreenCapture.endpoints where surface.endpoint(named: endpoint.name) == nil { surface.register(endpoint) }
         }
+        if screenCaptureOptedOut {
+            log.log("DebugTraceServer: screen capture is allowed without asking (DEBUGTRACE_SCREEN_CAPTURE=allow, loopback)")
+        } else if ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"] != nil {
+            log.log("DebugTraceServer: ignoring DEBUGTRACE_SCREEN_CAPTURE: it applies only to a loopback server on macOS")
+        }
         let candidates = (lastPort.map { [$0] } ?? []) + configuration.ports.filter { $0 != lastPort }
         for candidate in candidates {
             do {
@@ -564,6 +569,29 @@ public final class DebugTraceServer {
     /// Endpoints that show what is on screen. Asked for every call, or once for 15 minutes.
     nonisolated static let screenCaptureEndpoints: Set<String> = ["_screenshot", "_screen"]
 
+    /// `DEBUGTRACE_SCREEN_CAPTURE=allow` in the launch environment skips the screen-capture
+    /// prompt, for scripted runs on the developer's own Mac (a test harness taking screenshots
+    /// with nobody at the keyboard). Honoured only by a loopback server on macOS: there the
+    /// app and every client run on the Mac whose environment already chose. On iOS and
+    /// visionOS other apps can reach loopback, and a network server answers other machines,
+    /// so those always ask. Debug access and code patching are never affected.
+    nonisolated static func screenCaptureOptOut(environment: String?, binding: Binding,
+                                                macOS: Bool) -> Bool {
+        environment == "allow" && binding == .loopback && macOS
+    }
+
+    private nonisolated static var isMacOS: Bool {
+        #if os(macOS)
+        true
+        #else
+        false
+        #endif
+    }
+
+    private lazy var screenCaptureOptedOut = Self.screenCaptureOptOut(
+        environment: ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"],
+        binding: configuration.binding, macOS: Self.isMacOS)
+
     /// Nil unless the person at the device has allowed what `name` does, when it is one of the
     /// endpoints that need more than debug access: loading code (every patch) or capturing the screen.
     func gateSensitive(_ name: String, arguments: [String: JSONValue] = [:], for request: HTTPRequest) async -> DebugError? {
@@ -574,6 +602,7 @@ public final class DebugTraceServer {
             return await approve(request, purpose: .codePatching, detail: Self.patchDetail(arguments))
         }
         if declared == .screenCapture || Self.screenCaptureEndpoints.contains(name) {
+            if screenCaptureOptedOut { return nil }
             let detail: String
             switch name {
             case "_screenshot": detail = "a screenshot of its windows"

@@ -34,6 +34,16 @@ import Testing
         return ((response as! HTTPURLResponse).statusCode, try JSONValue.parse(data))
     }
 
+    /// `DEBUGTRACE_SCREEN_CAPTURE=allow` only ever skips the prompt for a loopback
+    /// server on macOS; any other value, binding or platform keeps asking.
+    @Test func screenCaptureOptOutNeedsLoopbackOnMac() {
+        #expect(DebugTraceServer.screenCaptureOptOut(environment: "allow", binding: .loopback, macOS: true))
+        #expect(!DebugTraceServer.screenCaptureOptOut(environment: "allow", binding: .network, macOS: true))
+        #expect(!DebugTraceServer.screenCaptureOptOut(environment: "allow", binding: .loopback, macOS: false))
+        #expect(!DebugTraceServer.screenCaptureOptOut(environment: "1", binding: .loopback, macOS: true))
+        #expect(!DebugTraceServer.screenCaptureOptOut(environment: nil, binding: .loopback, macOS: true))
+    }
+
     @Test func allowedClientsAreServedAndAskedOnce() async throws {
         let asked = Asked()
         let (server, base) = try await serve(.custom { request in
