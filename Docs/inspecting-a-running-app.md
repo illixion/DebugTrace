@@ -41,7 +41,8 @@ elements ("No Timers", the "New Timer" button) with frames. A view with no acces
 
 A window capture cannot see what a renderer composites itself, and an immersive-only app has no window.
 Such an app already has its own frame grab (Oneiros and LambdaVision each register a `screenshot` endpoint
-that reads the Metal drawable). **Declare it as showing the screen** so the server asks like it does for
+that reads the Metal drawable; Convolution's `stereoEyes` and spatial-ai-character's `webSnapshot` grab a
+video frame and a web view's viewport, and declare it the same way). **Declare it as showing the screen** so the server asks like it does for
 `_screenshot`:
 
 ```swift

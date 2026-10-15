@@ -55,6 +55,9 @@ Each is explained in the page named; this is the checklist.
 - **The trace wire formats change only together with the appstore repo** ([traces.md](Docs/traces.md)).
 - **A patch applies all or nothing**; `inject` says "rebuild" for anything a patch cannot do ([live-patching.md](Docs/live-patching.md)).
 - **A new endpoint's `releaseSafe` is a decision**: only data with no personal content.
+- **An endpoint that returns the screen declares `sensitivity: .screenCapture`**, and no app registers an
+  undeclared image endpoint to dodge the prompt. Scripted Mac runs use `DEBUGTRACE_SCREEN_CAPTURE=allow`
+  instead ([server-and-security.md](Docs/server-and-security.md), [inspecting-a-running-app.md](Docs/inspecting-a-running-app.md)).
 
 ## Build and test
 
