@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 debugtrace-mcp: one MCP server (stdio) for every app launched with
-`build-and-sign --mcp`, so each coding agent on the Mac needs a single entry:
+`build-and-sign --run --mcp`, so each coding agent on the Mac needs a single entry:
 
     claude mcp add -s user apps -- ~/Projects/DebugTrace/Tools/debugtrace-mcp
 
@@ -65,7 +65,7 @@ CALL_TIMEOUT_SECONDS = 200
 
 INSTRUCTIONS = (
     "Debug servers of the user's apps, running on their devices (dev builds signed by build-and-sign; "
-    "`build-and-sign --mcp` launches one with its log attached). Call `apps` to see what is running, `help` "
+    "`build-and-sign --run --mcp` launches one with its log attached). Call `apps` to see what is running, `help` "
     "to read an app's endpoints, then `call`. Queries only read; commands change app state. Every error "
     "carries a hint saying what to do next. Values the app logs as private show as <private>; don't try to "
     "work around that. The first request from you, and the first code change, each show a prompt on the "
@@ -79,7 +79,7 @@ INSTRUCTIONS = (
     "is on screen). Each asks the person at the device unless they chose Allow for 15 Minutes; they show "
     "whatever is on screen, so use them when needed, not to poll.\n"
     "- Change code without a rebuild: edit the Swift file, then `inject` (needs a launch with "
-    "`build-and-sign --mcp --inject`; no need to ask the user in chat first, the device's own "
+    "`build-and-sign --run --mcp --inject`; no need to ask the user in chat first, the device's own "
     "\"Allow code changes?\" prompt is the check). Call it rather than predicting an edit can't go live "
     "(a refused call applies nothing and says what to do instead), and read `warnings` in the reply: an edit "
     "can be accepted yet change nothing. "
@@ -91,7 +91,7 @@ INSTRUCTIONS = (
 TOOLS = [
     {
         "name": "apps",
-        "description": "Apps currently running with their debug server (launched with `build-and-sign --mcp`): name, bundle id, device, URL, when launched, and the console log file. Start here.",
+        "description": "Apps currently running with their debug server (launched with `build-and-sign --run --mcp`): name, bundle id, device, URL, when launched, and the console log file. Start here.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True},
     },
@@ -125,7 +125,7 @@ TOOLS = [
     },
     {
         "name": "inject",
-        "description": "Change the running app's code without rebuilding. Edit the Swift source file normally, then call this with no arguments: it finds the files that changed since the last injection, replaces the changed function and computed-property bodies in the live process, adds new methods, and reports what it did and how long it took (usually a few seconds). The app keeps its state. Needs an app launched with `build-and-sign --mcp --inject` (it embeds the patch runtime; the app needs no change). The device asks the person to allow every patch (each `inject` call, `run` included); if the reply says it is waiting, ask them to tap Allow, then call again. A patch cannot change a type's header (inheritance, generics), add an instance stored property, or change an initializer or protocol requirement: the reply lists each refusal with what to do instead, and nothing is applied. Most type changes still go live: new types (top-level or nested), `static let`s and typed `let name: T = value` constants are carried, and to change what a type is, leave it, write the new one as a new type and patch its caller. Rebuild only when that is not possible. Read `warnings` in the reply: an edit can be accepted yet change nothing (a reordered enum, an added `@MainActor` or `final`, a new signature whose old callers are untouched). Don't decide beforehand that an edit can't go live (a new property, a changed type): call `inject`, since a refused call applies nothing and says what to do instead. With no `files` it diffs every changed source file, including ones another agent edited in a shared package, and a refusal in any of them blocks the rest: pass `files` with just yours. Code inside #if is fine: each #if is evaluated with the flags the app was built with, and only the branch it runs is patched. A method a patch adds is callable from patched code, not from `run`. Optional `run` is a Swift function body (it must `return` a value) evaluated on the main actor afterwards, with the app's code in scope; its result comes back as `output`. Code you edit stays edited on disk, so the next normal build has the change too.",
+        "description": "Change the running app's code without rebuilding. Edit the Swift source file normally, then call this with no arguments: it finds the files that changed since the last injection, replaces the changed function and computed-property bodies in the live process, adds new methods, and reports what it did and how long it took (usually a few seconds). The app keeps its state. Needs an app launched with `build-and-sign --run --mcp --inject` (it embeds the patch runtime; the app needs no change). The device asks the person to allow every patch (each `inject` call, `run` included); if the reply says it is waiting, ask them to tap Allow, then call again. A patch cannot change a type's header (inheritance, generics), add an instance stored property, or change an initializer or protocol requirement: the reply lists each refusal with what to do instead, and nothing is applied. Most type changes still go live: new types (top-level or nested), `static let`s and typed `let name: T = value` constants are carried, and to change what a type is, leave it, write the new one as a new type and patch its caller. Rebuild only when that is not possible. Read `warnings` in the reply: an edit can be accepted yet change nothing (a reordered enum, an added `@MainActor` or `final`, a new signature whose old callers are untouched). Don't decide beforehand that an edit can't go live (a new property, a changed type): call `inject`, since a refused call applies nothing and says what to do instead. With no `files` it diffs every changed source file, including ones another agent edited in a shared package, and a refusal in any of them blocks the rest: pass `files` with just yours. Code inside #if is fine: each #if is evaluated with the flags the app was built with, and only the branch it runs is patched. A method a patch adds is callable from patched code, not from `run`. Optional `run` is a Swift function body (it must `return` a value) evaluated on the main actor afterwards, with the app's code in scope; its result comes back as `output`. Code you edit stays edited on disk, so the next normal build has the change too.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -408,10 +408,10 @@ def describe(session):
         described["inject"] = {"ready": True, "note": "launched with --inject: edit Swift files, then call `inject`"}
     elif session.get("source") == "bonjour":
         described["inject"] = {"ready": "unknown", "note": "attached without a launch record; `inject` finds out when called, "
-                                                           "or relaunch with `build-and-sign --mcp --inject`"}
+                                                           "or relaunch with `build-and-sign --run --mcp --inject`"}
     else:
         described["inject"] = {"ready": False, "note": "not launched with --inject; `inject` needs "
-                                                       "`build-and-sign --mcp --inject` from the app's repo"}
+                                                       "`build-and-sign --run --mcp --inject` from the app's repo"}
     return described
 
 
@@ -420,7 +420,7 @@ def resolve(app):
     if not sessions:
         raise ToolError("no app is running with its debug server",
                         "open a dev build signed by build-and-sign on a device on this network, or launch one "
-                        "with `build-and-sign --mcp` (from the app's repo), then call `apps`")
+                        "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`")
     if not app:
         if len(sessions) == 1:
             return sessions[0]
@@ -488,7 +488,7 @@ def request(session, path, body=None):
         return error.code, error.headers.get("Content-Type", ""), error.read()
     except (urllib.error.URLError, OSError) as error:
         raise ToolError(f"{session.get('appName')} did not answer at {session['url']}: {getattr(error, 'reason', error)}",
-                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --mcp`")
+                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`")
 
 
 _verified = set()
@@ -510,7 +510,7 @@ def verified(session):
                         "the build on the device is not the one the ledger describes; reinstall it with build-and-sign")
     if bundle and bundle != session.get("bundleId"):
         raise ToolError(f"{session['url']} is now served by {bundle}, not {session.get('bundleId')}",
-                        "relaunch the app with `build-and-sign --mcp` to refresh its session")
+                        "relaunch the app with `build-and-sign --run --mcp` to refresh its session")
     _verified.add(key)
     return session
 
@@ -538,7 +538,7 @@ def tool_apps(_):
     sessions = all_sessions()
     if not sessions:
         return text_result({"apps": [], "hint": "open a dev build signed by build-and-sign on a device on this network, "
-                                                "or launch one with `build-and-sign --mcp`"})
+                                                "or launch one with `build-and-sign --run --mcp`"})
     return text_result({"apps": [describe(s) for s in sessions]})
 
 
@@ -631,7 +631,7 @@ def tool_inject(arguments):
     directory = session.get("injectDir")
     if not directory:
         raise ToolError(f"{session.get('appName')} was not launched for live patching",
-                        "rebuild and relaunch it with `build-and-sign --mcp --inject` from the app's repo")
+                        "rebuild and relaunch it with `build-and-sign --run --mcp --inject` from the app's repo")
     files = arguments.get("files") or []
     if isinstance(files, str):
         files = [files]
@@ -690,7 +690,7 @@ def tool_inject(arguments):
         status, reply = app_call(session, "_inject", arguments)
         if "encoding" in arguments and status == 400 and "encoding" in json.dumps(reply):
             raise ToolError(f"{session.get('appName')}'s patch runtime is too old to take a patch this large",
-                            "relaunch it with `build-and-sign --mcp --inject` (that rebuilds the runtime), or inject fewer files at once")
+                            "relaunch it with `build-and-sign --run --mcp --inject` (that rebuilds the runtime), or inject fewer files at once")
         if status >= 400 or not reply.get("ok"):
             return text_result({"ok": False, "applied": loaded, "failedAt": dylib["label"], "reply": reply,
                                 "hint": "files are unchanged on disk; fix the reported problem and call inject again"}, is_error=True)

@@ -161,7 +161,7 @@ def load_state(directory):
             return json.load(handle)
     except (OSError, ValueError):
         raise Failure("this build was not made for live patching",
-                      "rebuild and relaunch with `build-and-sign --mcp --inject`")
+                      "rebuild and relaunch with `build-and-sign --run --mcp --inject`")
 
 
 def rewriter():
@@ -323,7 +323,7 @@ def compile_patch(state, module, sources, label, work):
             # (build-and-sign --inject keeps its own DerivedData-inject, so only a hand-run build can).
             hint = (f"the {module} module in the build products was not built for live patching, so no patch can compile against it "
                     "(something rebuilt it without the patching flags, e.g. an `xcodebuild` pointed at build/DerivedData-inject): "
-                    "relaunch with `build-and-sign --mcp --inject`")
+                    "relaunch with `build-and-sign --run --mcp --inject`")
         raise Failure(f"the patch for {module} did not compile", hint,
                       compileErrors=errors or result.stderr.splitlines()[-20:], patchSource=sources)
     return dylib, round((time.monotonic() - started) * 1000)
@@ -377,7 +377,7 @@ def refusal_hint(problems, named):
             "adds methods, nested and top-level types, `static let`s and typed `let` constants; it cannot change a type's "
             "header (inheritance, generics), add an instance stored property or change an initializer. To change what a "
             "type is, leave it as it was, write the new one as a new type and patch the code that uses it. "
-            "Rebuild with `build-and-sign --mcp --inject` only if that is not possible")
+            "Rebuild with `build-and-sign --run --mcp --inject` only if that is not possible")
     files = sorted({p["file"] for p in problems})
     if not named and len(files) > 1:
         hint += (f". Not every refusal need be yours: this call diffed every changed source file ({', '.join(files)}), and a file "
@@ -420,7 +420,7 @@ def command_patch(options):
         raise Failure(
             f"{', '.join(fixed)} was built without live patching, so its code cannot be replaced",
             "this build patches only the app's own module (INJECT_SCOPE=app); to patch package code, rebuild "
-            "with INJECT_SCOPE=all build-and-sign --mcp --inject, or move the change into the app",
+            "with INJECT_SCOPE=all build-and-sign --run --mcp --inject, or move the change into the app",
             rebuildNeeded=True, modules=fixed)
 
     work = tempfile.mkdtemp(prefix="debugtrace-inject-")

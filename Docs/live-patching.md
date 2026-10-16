@@ -9,7 +9,7 @@ too slow). **Measured on a Vision Pro (visionOS 27.2, TXM):** rewrite 15 ms, com
 (6 s first), sign 0.3 s, load 0.2 s.
 
 ```
-build-and-sign --mcp --inject      once: builds so functions are replaceable, launches, records the build
+build-and-sign --run --mcp --inject      once: builds so functions are replaceable, launches, records the build
 (edit Foo.swift as usual)
 inject                             the `apps` MCP tool: patches what changed since the last injection
 inject {run: "return model.speed"} also evaluates a Swift function body afterwards, result in `output`
@@ -195,4 +195,4 @@ generic types (about 800 KB for Hypnos's `SettingsTabView`), more than the serve
 The `inject` tool sends such a patch as raw DEFLATE with its inflated size (`encoding=deflate`, `bytes`),
 and `_inject` inflates it into a buffer of exactly that size. Ordinary patches go as before. The runtime that
 does the inflating is embedded at build time, so an app launched before this existed says to relaunch with
-`build-and-sign --mcp --inject`.
+`build-and-sign --run --mcp --inject`.

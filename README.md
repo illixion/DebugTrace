@@ -68,7 +68,7 @@ private unless marked `.public`. `.sensitive` values are never kept.
 
 ## Live code patching
 
-Launch with `build-and-sign --mcp --inject`, edit a Swift file, and the `inject` tool of the `apps` MCP
+Launch with `build-and-sign --run --mcp --inject`, edit a Swift file, and the `inject` tool of the `apps` MCP
 server replaces the changed function bodies in the running app in a few seconds, state intact. The app
 needs no change: `--inject` embeds the patch runtime and `DebugTraceServer` loads it (or link
 `DebugTraceInject` and call `register()` yourself). `inject` with `run` evaluates a Swift function body

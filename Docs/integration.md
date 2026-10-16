@@ -76,7 +76,7 @@ struct MyApp: App {
 - An app that already has an `init()` or an app-delegate launch hook adds the two lines
   there. Keep them early: before anything logs.
 
-**Check:** build and run. With `build-and-sign --mcp` the console shows `listening on port N`.
+**Check:** build and run. With `build-and-sign --run --mcp` the console shows `listening on port N`.
 
 ## 3. Switch logging to `DebugLogger`
 
@@ -120,9 +120,9 @@ command token) into the bundle, adds `NSLocalNetworkUsageDescription` and
 the build in the key ledger.
 
 ```bash
-build-and-sign                  # a launched debug session by default (--mcp)
-build-and-sign --no-mcp         # install only; the server still runs, attach later
-build-and-sign --mcp --inject   # also embed the live-patching runtime
+build-and-sign --run            # launch as a debug session (MCP_DEFAULT=on; else add --mcp)
+build-and-sign                  # install only; the server starts on the next launch, attach then
+build-and-sign --run --mcp --inject   # also embed the live-patching runtime
 ```
 
 **Check:** call the `apps` tool (or `debugtrace-mcp discover`): the app is listed. Then
@@ -163,7 +163,7 @@ trace in end-user terms and includes only `releaseSafe` endpoints.
 
 ## 7. Live code patching (optional, development only)
 
-`build-and-sign --mcp --inject` and the `inject` tool need no app change. A patched SwiftUI
+`build-and-sign --run --mcp --inject` and the `inject` tool need no app change. A patched SwiftUI
 `body` does not re-run until its inputs change; the app opts in to a refresh. See
 [live-patching.md](live-patching.md#making-swiftui-redraw-after-a-patch).
 
@@ -187,7 +187,7 @@ trace in end-user terms and includes only `releaseSafe` endpoints.
 - [ ] `DebugTrace.configure` and `startIfRequested()` at launch; `.debugApprovalPrompts()` on
       every window group and the `DebugApprovalWindow()` scene (visionOS and macOS).
 - [ ] No bare `os.Logger`, `NSLog` or `print` left in app-owned code; privacy labels reviewed.
-- [ ] `build-and-sign --mcp` deploys; `apps` lists the app; `call _info` and `call _logs` answer.
+- [ ] `build-and-sign --run --mcp` deploys; `apps` lists the app; `call _info` and `call _logs` answer.
 - [ ] The app's own state is exposed through at least one endpoint, and each endpoint's
       `releaseSafe` was a decision, not a default.
 - [ ] A **normal** build of the app still builds and launches with no server flags set.

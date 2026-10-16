@@ -48,7 +48,7 @@ public final class DebugTraceServer {
     }
 
     public enum Authentication: Sendable {
-        /// The token `build-and-sign --mcp` passes at launch
+        /// The token `build-and-sign --run --mcp` passes at launch
         /// (`DEBUGTRACE_TOKEN`), else the bundle credential's `CommandToken`,
         /// else open.
         case automatic

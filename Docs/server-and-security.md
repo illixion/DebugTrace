@@ -38,7 +38,7 @@ TestFlight) never listens: `requested(...)` and `start()` both refuse.
   the bearer token off the LAN. Off the local network, `bas --mcp` records a session.
 - **Ports are not identities.** The server takes the first free port in 8642–8691, so several
   apps can serve at once. Discovery and session records carry the port.
-- **Session records** (`bas --mcp`, which implies `--log`) live in
+- **Session records** (`bas --run --mcp`, a launch with `--log`) live in
   `~/.local/state/debugtrace/sessions/<bundle id>@<device>.json`, with the pid of the
   `devicectl --console` process as liveness. `bas` reads the port from the server's
   `listening on port N` line and finds a reachable host: the device name lowercased first
