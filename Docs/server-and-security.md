@@ -62,9 +62,11 @@ text and locations are personal.
 
 - **Token.** `Authentication.automatic` (the default) takes `DEBUGTRACE_TOKEN` from the
   launch environment, else the bundle credential's `CommandToken`. build-and-sign writes a
-  per-build `CommandToken` into the credential and into the key ledger record (mode 600), and
-  `bas --mcp` passes that same token, so a session and a later attach agree. With neither,
-  the server is open.
+  per-build `CommandToken` into the credential and into the key ledger record (mode 600).
+  The app authenticates from its signed credential, so build-and-sign must not put the bearer
+  token in `devicectl` arguments; it uses `DEVICECTL_CHILD_*` for launch settings instead.
+  The MCP session record uses that same ledger token, so a session and a later attach agree.
+  With neither credential token nor launch token, the server is open.
 - **Approval on the device.** After the token check, each client must be allowed in the app
   (`Configuration.approval`, `.ask` by default): the first request from a client name
   (`X-DebugTrace-Client`, else the User-Agent) shows "Allow debug access?" with *Allow* (this
