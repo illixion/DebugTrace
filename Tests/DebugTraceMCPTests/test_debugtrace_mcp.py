@@ -267,6 +267,80 @@ class Discovery(unittest.TestCase):
         finally:
             mcp.session_records, mcp.recent_discoveries = saved
 
+    def test_bonjour_recovers_injection_metadata_after_console_streamer_exits(self):
+        import tempfile
+        saved = (mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                mcp.SESSIONS_DIR = directory
+                mcp.pid_is_console_streamer = lambda pid: False
+                record = {
+                    "bundleId": "pro.example.app", "device": "ixPhone", "keyId": "build-key-1",
+                    "url": "http://ixphone:8645", "pid": 12345, "projectRoot": "/Users/x/Projects/App",
+                    "injectDir": "/Users/x/Projects/App/build/inject", "consoleLog": "/tmp/app.log",
+                    "startedAt": "2026-10-18T12:00:00+00:00", "token": "old-token",
+                }
+                path = os.path.join(directory, "pro.example.app@ixPhone.json")
+                with open(path, "w") as handle:
+                    json.dump(record, handle)
+                mcp.recent_discoveries = lambda: [{
+                    "bundleId": "pro.example.app", "device": "ixPhone", "keyId": "build-key-1",
+                    "url": "http://ixphone:8645", "token": "ledger-token", "attachable": True,
+                    "source": "bonjour", "build": "abc1234",
+                }]
+
+                sessions = mcp.all_sessions()
+
+                self.assertEqual(len(sessions), 1)
+                self.assertEqual(sessions[0]["injectDir"], record["injectDir"])
+                self.assertEqual(sessions[0]["projectRoot"], record["projectRoot"])
+                self.assertEqual(sessions[0]["token"], "ledger-token")
+                self.assertEqual(sessions[0]["source"], "bonjour")
+                self.assertTrue(os.path.exists(path))
+        finally:
+            mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries = saved
+
+    def test_dormant_session_metadata_is_not_listed_without_matching_bonjour(self):
+        import tempfile
+        saved = (mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                mcp.SESSIONS_DIR = directory
+                mcp.pid_is_console_streamer = lambda pid: False
+                path = os.path.join(directory, "pro.example.app@ixPhone.json")
+                with open(path, "w") as handle:
+                    json.dump({"bundleId": "pro.example.app", "device": "ixPhone", "pid": 12345,
+                               "url": "http://ixphone:8645", "keyId": "build-key-1"}, handle)
+                mcp.recent_discoveries = lambda: []
+
+                self.assertEqual(mcp.all_sessions(), [])
+                self.assertTrue(os.path.exists(path))
+        finally:
+            mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries = saved
+
+    def test_dormant_metadata_from_another_build_does_not_enable_injection(self):
+        import tempfile
+        saved = (mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries)
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                mcp.SESSIONS_DIR = directory
+                mcp.pid_is_console_streamer = lambda pid: False
+                with open(os.path.join(directory, "pro.example.app@ixPhone.json"), "w") as handle:
+                    json.dump({"bundleId": "pro.example.app", "device": "ixPhone", "pid": 12345,
+                               "url": "http://ixphone:8645", "keyId": "old-build",
+                               "injectDir": "/old/build/inject"}, handle)
+                mcp.recent_discoveries = lambda: [{
+                    "bundleId": "pro.example.app", "device": "ixPhone", "keyId": "new-build",
+                    "url": "http://ixphone:8645", "token": "ledger-token", "attachable": True,
+                    "source": "bonjour",
+                }]
+
+                session, = mcp.all_sessions()
+
+                self.assertNotIn("injectDir", session)
+        finally:
+            mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries = saved
+
 
 if __name__ == "__main__":
     unittest.main()

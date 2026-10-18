@@ -8,8 +8,9 @@ debugtrace-mcp: one MCP server (stdio) for every app launched with
 Apps don't have fixed ports. Each `bas --mcp` launch records a session in
 ~/.local/state/debugtrace/sessions/<bundle id>@<device>.json: the app, the
 device, the URL its server bound, and the pid of the `devicectl --console`
-process streaming its log. That process exits when the app does, so a
-session whose pid is gone is over. The tools below never change, whichever
+process streaming its log. Usually that process exits when the app does. If a
+shell runner reaps it early, the private record is retained and only reattached
+when Bonjour advertises the same bundle, device and build key id. The tools below never change, whichever
 apps are running, so an agent session that started before an app launched
 still works:
 
@@ -28,6 +29,11 @@ and the app's identity comes from that ledger record. So an app that is
 already running can be attached to without a relaunch. Bonjour
 finds apps on the local network; each is reached at its tailnet
 name when that answers, since macOS refuses Python LAN connections.
+
+If the `devicectl --console` streamer exits while the app's server is still
+advertising, Bonjour can reattach it to the original launch record by its
+build key id. This preserves the build's injection metadata without listing a
+server that is no longer advertising.
 
 `debugtrace-mcp discover` prints what is found, as JSON (tokens left out),
 for other tools on this Mac such as the appstore page.
@@ -372,11 +378,13 @@ def session_records():
             session["_path"] = path
             sessions.append(session)
         else:
-            # The app ended (its console stream exited): the session is over.
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+            # A shell/runner can reap the detached devicectl console process
+            # while the app itself keeps serving. Keep the private launch
+            # metadata on disk; all_sessions only revives it when Bonjour
+            # proves that this exact build is still advertising.
+            session["_path"] = path
+            session["_consoleEnded"] = True
+            sessions.append(session)
     return sessions
 
 
@@ -385,13 +393,31 @@ def _port(url):
 
 
 def all_sessions():
-    """Session records (bas --mcp: console attached) plus attachable Bonjour
-    finds. A record wins over its own advertisement, matched on bundle id and port."""
-    sessions = session_records()
+    """Live console records plus Bonjour finds, recovering dead-console
+    metadata only when the exact recorded build is still advertising."""
+    records = session_records()
+    sessions = [s for s in records if not s.get("_consoleEnded")]
+    inactive = [s for s in records if s.get("_consoleEnded")]
     seen = {(s.get("bundleId"), _port(s.get("url", ""))) for s in sessions}
     for found in recent_discoveries():
         if (found.get("bundleId"), _port(found["url"])) not in seen:
-            sessions.append(found)
+            # A dead devicectl streamer is not proof that its app stopped.
+            # Only restore its project/inject paths when the signed build key
+            # id, bundle and device all match the current Bonjour service.
+            recovered = next((record for record in inactive
+                              if record.get("bundleId") == found.get("bundleId")
+                              and str(record.get("device") or "").casefold()
+                                  == str(found.get("device") or "").casefold()
+                              and record.get("keyId")
+                              and record.get("keyId") == found.get("keyId")), None)
+            if recovered:
+                merged = dict(found)
+                for key in ("projectRoot", "injectDir", "consoleLog", "startedAt", "_path"):
+                    if recovered.get(key) is not None:
+                        merged[key] = recovered[key]
+                sessions.append(merged)
+            else:
+                sessions.append(found)
     return sessions
 
 
