@@ -42,8 +42,9 @@ final class MCPHandler {
             return (result(id: id, [
                 "protocolVersion": .string(version),
                 "capabilities": ["tools": ["listChanged": false]],
-                "serverInfo": ["name": .string("\(info.app.name) debug"), "version": .string(info.app.build)],
-                "instructions": .string(instructions(info)),
+                "serverInfo": ["name": .string(server.configuration.mcpServerName ?? "\(info.app.name) debug"),
+                               "version": .string(info.app.build)],
+                "instructions": .string(server.configuration.mcpInstructions ?? instructions(info)),
             ]), nil)
         case "ping":
             return (result(id: id, [:]), nil)

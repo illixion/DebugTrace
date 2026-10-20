@@ -188,6 +188,24 @@ import Testing
         #expect(unknown["error"]?["code"] == -32601)
     }
 
+    /// A surface that is an app's own tool list: its own name and
+    /// instructions, and none of the debug built-ins added behind its back.
+    @Test func aToolSurfaceSaysWhatItIs() async throws {
+        let surface = DebugSurface(includeBuiltins: false)
+        surface.register(.query("page", "the page") { _ in ["title": "Home"] as JSONValue })
+        let server = DebugTraceServer(surface: surface, configuration: .init(
+            ports: 0...0, binding: .loopback, authentication: .token("secret"), approval: .allowAll,
+            addsDiagnostics: false, mcpServerName: "browser", mcpInstructions: "Start with page."))
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = Client(base: URL(string: "http://127.0.0.1:\(port)")!, session: URLSession(configuration: .ephemeral))
+        let (_, initialized) = try await client.json("POST", "/mcp", json: #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#)
+        #expect(initialized["result"]?["serverInfo"]?["name"] == "browser")
+        #expect(initialized["result"]?["instructions"] == "Start with page.")
+        let (_, list) = try await client.json("POST", "/mcp", json: #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        #expect(list["result"]?["tools"]?.arrayValue?.compactMap { $0["name"]?.stringValue } == ["page"])
+    }
+
     @Test func tracesAreDownloadable() async throws {
         let (server, client) = try await start()
         defer { server.stop() }

@@ -33,6 +33,12 @@ anything:
   spec allows). Tool failures are `isError: true` results, so the model sees the hint.
   Only malformed JSON-RPC gets a protocol error. Images come back as MCP image content.
   Protocol versions supported: 2025-06-18, 2025-03-26, 2024-11-05.
+- **A surface can be an app's own tool list, not a debug one.** A second `DebugTraceServer`
+  over its own `DebugSurface(includeBuiltins: false)` serves an app feature to agents with
+  everything above: Raven for Mac's agent harness serves RAVESDK's `RAVEBrowserTools` page
+  tools that way, in release builds (`allowedInRelease`), loopback with a token. For that
+  shape, `addsDiagnostics: false` keeps `_profile`, `_screenshot` and `_screen` off the
+  surface, and `mcpServerName`/`mcpInstructions` replace what `initialize` says.
 
 Built-ins every app gets: `_info`, `_logs`, `_features`, `_memory`, `_snapshot`, `_trace`; development builds with the server also get `_screenshot` and `_screen` ([inspecting-a-running-app.md](inspecting-a-running-app.md)). `_memory` is
 read-only and `releaseSafe` (sizes only): footprint, peak, `availableBytes` (headroom before jetsam,

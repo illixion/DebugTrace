@@ -101,6 +101,15 @@ public final class DebugTraceServer {
         /// those replies: this limits what can be asked, not what a safe
         /// endpoint returns, so test them (see RegentChat's privacy tests).
         public var confidential: Bool
+        /// Register `_profile`, `_screenshot` and `_screen` on the surface at
+        /// start. Off for a surface that is an app's own tool list rather than
+        /// a debug one (Raven's agent harness serves page tools, and an
+        /// agent there has no use for the app's profiler).
+        public var addsDiagnostics: Bool
+        /// What MCP `initialize` says: the server's name, and how to use it.
+        /// Nil keeps the debug surface's ("<app> debug", start with `_info`).
+        public var mcpServerName: String?
+        public var mcpInstructions: String?
 
         public static let defaultPorts: ClosedRange<UInt16> = 8642...8691
 
@@ -109,7 +118,8 @@ public final class DebugTraceServer {
                     authentication: Authentication = .automatic, maxBodyBytes: Int = 1 << 20,
                     redactsResponses: Bool = true, allowedInRelease: Bool = false, advertises: Bool = true,
                     approval: DebugApproval = .ask, approvalTimeout: Duration = .seconds(60),
-                    approvalSound: Bool = true, loadsPatchRuntime: Bool = true, confidential: Bool = false) {
+                    approvalSound: Bool = true, loadsPatchRuntime: Bool = true, confidential: Bool = false,
+                    addsDiagnostics: Bool = true, mcpServerName: String? = nil, mcpInstructions: String? = nil) {
             self.ports = ports
             self.binding = binding
             self.authentication = authentication
@@ -122,6 +132,9 @@ public final class DebugTraceServer {
             self.approvalSound = approvalSound
             self.loadsPatchRuntime = loadsPatchRuntime && !confidential
             self.confidential = confidential
+            self.addsDiagnostics = addsDiagnostics
+            self.mcpServerName = mcpServerName
+            self.mcpInstructions = mcpInstructions
         }
     }
 
@@ -237,9 +250,9 @@ public final class DebugTraceServer {
                              hint: "set Configuration.allowedInRelease, or capture a trace from the app instead")
         }
         if configuration.loadsPatchRuntime { DebugPatchRuntimeLoader.loadIfEmbedded(log: log) }
-        if surface.endpoint(named: "_profile") == nil { surface.register(DebugProfiler.endpoint) }
+        if configuration.addsDiagnostics, surface.endpoint(named: "_profile") == nil { surface.register(DebugProfiler.endpoint) }
         // What is on screen is personal: a release build never offers it.
-        if DebugTrace.privacy != .release {
+        if configuration.addsDiagnostics, DebugTrace.privacy != .release {
             for endpoint in DebugScreenCapture.endpoints where surface.endpoint(named: endpoint.name) == nil { surface.register(endpoint) }
         }
         if screenCaptureOptedOut {
