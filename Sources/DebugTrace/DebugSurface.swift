@@ -262,6 +262,13 @@ public final class DebugSurface {
 
     // MARK: Built-ins
 
+    /// `"a, b"` → `["a", "b"]`; nil or blank → `[]`.
+    static func categoryList(_ text: String?) -> [String] {
+        (text ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
     private func registerBuiltins() {
         register(.query("_info", "App identity (bundle id, git SHA build, version), device, process health (memory footprint, thermal state, uptime) and trace configuration, including the privacy mode and the log buffer's fill. Start here.",
                         releaseSafe: true) { _ in
@@ -270,13 +277,14 @@ public final class DebugSurface {
 
         register(.query(
             "_logs",
-            "This app's log lines, newest last. source=app (default) is the app's own logging, every level including debug, for the whole run up to the buffer's cap: cheap, call it as often as needed. source=system is the OS unified log of this process (Apple frameworks, code not yet on the app's logger): development builds only, info level and up, only the last few minutes, and each call makes the OS log daemon scan its whole archive (about 2 s, and it slows the device), so don't poll it. Both are gone after a relaunch (see _features for what persists). Values the app logged as private show as <private>; secrets are redacted.",
+            "This app's log lines, newest last. source=app (default) is the app's own logging, every level including debug, for the whole run up to the buffer's cap: cheap, call it as often as needed. source=system is the OS unified log of this process (Apple frameworks, code not yet on the app's logger): development builds only, info level and up, only the last few minutes, and each call makes the OS log daemon scan its whole archive (about 2 s, and it slows the device), so don't poll it. Both are gone after a relaunch (see _features for what persists). Values the app logged as private show as <private>; secrets are redacted. Every reply counts its matches per category (`categories`): when one chatty category fills `limit`, pass it to excludeCategory rather than raising the limit. For the whole run in one file, capture a trace instead.",
             parameters: [
                 .string("source", "app: the app's own log buffer; system: the OS unified log (development builds only)",
                         default: "app", choices: ["app", "system"]),
                 .integer("sinceSeconds", "how far back to read", default: 300, range: 1...86_400),
                 .string("level", "minimum level", default: "info", choices: DebugLogLevel.allCases.map(\.rawValue)),
-                .string("category", "only this logger category (exact match)"),
+                .string("category", "only these logger categories (exact match, comma-separated)"),
+                .string("excludeCategory", "drop these logger categories (exact match, comma-separated), e.g. a per-frame latency line"),
                 .string("contains", "only entries whose message or category contains this text (case-insensitive, matched against the redacted text)"),
                 .integer("limit", "maximum entries returned; the newest are kept", default: 200, range: 1...5_000),
                 .string("format", "lines: one compact string per entry; json: objects", default: "lines", choices: ["lines", "json"]),
@@ -317,6 +325,9 @@ public final class DebugSurface {
                 contains: arguments.string("contains"),
                 limit: arguments.int("limit") ?? 200)
             query.afterSequence = after
+            query.categories = Self.categoryList(arguments.string("category"))
+            query.category = nil
+            query.excludedCategories = Self.categoryList(arguments.string("excludeCategory"))
             let initialQuery = query
             var result = system
                 ? try await Task.detached(priority: .utility) {
@@ -340,6 +351,7 @@ public final class DebugSurface {
             return DebugLogsReply(source: system ? "system" : "app", entries: entries,
                                   returned: result.entries.count, matched: result.matched,
                                   truncated: result.truncated, lastSequence: result.lastSequence,
+                                  categories: result.categoryCounts,
                                   buffer: system ? nil : DebugLogBuffer.shared.stats)
         })
 
@@ -399,6 +411,8 @@ struct DebugLogsReply: Encodable {
     let truncated: Bool
     /// For source=app: the cursor to pass back as afterSequence.
     let lastSequence: Int?
+    /// Matches per category before `limit`, to see what to exclude.
+    let categories: [String: Int]
     /// For source=app: fill and evictions, so a reader can tell "nothing
     /// happened" from "it scrolled out".
     let buffer: DebugLogBuffer.Stats?

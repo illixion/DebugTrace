@@ -5,7 +5,7 @@ tools, in the order to reach for them. All of them go through the `apps` MCP too
 
 | Question | Tool |
 |---|---|
-| What did the app log, and what led up to it? | `_logs` (live tail with `afterSequence`/`waitSeconds`), `_features` (breadcrumbs, survive a crash) |
+| What did the app log, and what led up to it? | `_logs` (live tail with `afterSequence`/`waitSeconds`; each reply counts matches per category, so drop a chatty one with `excludeCategory`; through the MCP a reply too large to return is saved to a file on the Mac), `_features` (breadcrumbs, survive a crash) |
 | What does it look like? | `_screenshot` |
 | What is on screen, as text, and where? | `_screen` |
 | What does the model behind the view hold? | an endpoint the app registered, or `inject` with `run` (evaluates Swift in the live app) |

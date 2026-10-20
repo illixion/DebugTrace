@@ -116,7 +116,7 @@ TOOLS = [
     },
     {
         "name": "call",
-        "description": "Run one endpoint of a running app and return its result. Pass the endpoint's parameters inside `arguments`, e.g. {\"endpoint\": \"_logs\", \"arguments\": {\"level\": \"error\"}}. Read `help` first for the endpoint's parameters. Built-ins every app has: _info, _logs (source=app|system, level, contains, limit, sinceSeconds, afterSequence/waitSeconds to tail), _features, _memory (footprint, headroom, malloc, GPU, region kinds; compare two calls), _profile (seconds, intervalMs, threads=main|all: busy threads, hot functions and stacks), _snapshot, _trace. Commands change app state.",
+        "description": "Run one endpoint of a running app and return its result. Pass the endpoint's parameters inside `arguments`, e.g. {\"endpoint\": \"_logs\", \"arguments\": {\"level\": \"error\"}}. Read `help` first for the endpoint's parameters. Built-ins every app has: _info, _logs (source=app|system, level, category/excludeCategory, contains, limit, sinceSeconds, afterSequence/waitSeconds to tail; each reply counts matches per category; a reply too large to return is saved to a file here and the newest lines come back), _features, _memory (footprint, headroom, malloc, GPU, region kinds; compare two calls), _profile (seconds, intervalMs, threads=main|all: busy threads, hot functions and stacks), _snapshot, _trace. Commands change app state.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -585,12 +585,48 @@ def tool_call(arguments):
         raise ToolError("`endpoint` must be a string", "call `help` to list the app's endpoints")
     status, content_type, raw = request(session, "/_call", {"name": endpoint, "arguments": arguments.get("arguments") or {}})
     if content_type.startswith("application/json"):
+        if status < 400 and len(raw) > MAX_INLINE_REPLY:
+            return spilled_reply(session, endpoint, raw)
         return text_result(raw.decode("utf-8", "replace"), is_error=status >= 400)
     if content_type.startswith("image/"):
         return {"content": [{"type": "image", "data": base64.b64encode(raw).decode(), "mimeType": content_type.split(";")[0]}]}
     extension = content_type.split("/")[-1].split(";")[0] or "bin"
     path = save_file(session, f"{endpoint}.{extension}", raw)
     return text_result({"ok": True, "endpoint": endpoint, "savedTo": path, "contentType": content_type, "bytes": len(raw)})
+
+
+# Past this a reply is more than an agent's tool result holds (Claude Code cut
+# a 227 KB `_logs` reply off at about 90 KB), so it goes to a file on this Mac
+# and the reply says where, what it held, and the newest lines.
+MAX_INLINE_REPLY = 60_000
+SPILL_TAIL_LINES = 40
+
+
+def spilled_reply(session, endpoint, raw):
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    try:
+        reply = json.loads(raw)
+    except ValueError:
+        reply = None
+    data = reply.get("data") if isinstance(reply, dict) else None
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if isinstance(entries, list) and all(isinstance(e, str) for e in entries):
+        # `_logs` in lines format: one line per entry, so it greps as a log.
+        path = save_file(session, f"{endpoint}-{stamp}.log", ("\n".join(entries) + "\n").encode())
+        summary = {k: data[k] for k in ("source", "returned", "matched", "truncated", "lastSequence",
+                                         "categories", "buffer") if k in data}
+        return text_result({"ok": True, "endpoint": endpoint, "savedTo": path, "bytes": len(raw),
+                            "note": f"{len(entries)} lines, too many to return inline: the whole reply is in savedTo, "
+                                    f"one entry per line. The newest {min(SPILL_TAIL_LINES, len(entries))} follow.",
+                            "hint": "grep the file, or narrow the call: excludeCategory for the chatty categories "
+                                    "in `categories`, or category/contains/level",
+                            **summary, "newest": entries[-SPILL_TAIL_LINES:]})
+    path = save_file(session, f"{endpoint}-{stamp}.json", raw)
+    keys = sorted(data.keys()) if isinstance(data, dict) else None
+    return text_result({"ok": True, "endpoint": endpoint, "savedTo": path, "bytes": len(raw),
+                        "note": "the reply is too large to return inline; it is saved whole in savedTo",
+                        "dataKeys": keys,
+                        "hint": "read savedTo with jq, or narrow the call's arguments"})
 
 
 def tool_trace(arguments):

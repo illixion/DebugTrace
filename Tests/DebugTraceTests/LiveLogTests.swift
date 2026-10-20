@@ -87,7 +87,51 @@ import Testing
         #expect(DebugLogReader.buffered(since, buffer: buffer, redactor: DebugRedactor.standard).entries.count == 1)
     }
 
+    /// Raven's call log on 2026-10-20: a per-frame `cameraProxy` latency line
+    /// took 229 of the 400 lines asked for, and the call's start fell out of
+    /// the window. The counts say which category that is; excluding it gets
+    /// the window back.
+    @Test func excludingAChattyCategoryAndCountingWhatMatched() {
+        let buffer = DebugLogBuffer(mode: .development)
+        let noisy = DebugLogger(subsystem: "pro.rave.tests.live", category: "cameraProxy", buffer: buffer)
+        let audio = DebugLogger(subsystem: "pro.rave.tests.live", category: "audio", buffer: buffer)
+        audio.error("interruption began")
+        for _ in 1...5 { noisy.info("latency") }
+        audio.info("call ended")
+
+        var crowded = query(after: 0, limit: 3)
+        let full = DebugLogReader.buffered(crowded, buffer: buffer, redactor: DebugRedactor.standard)
+        #expect(!full.entries.map(\.message).contains("interruption began"))
+        #expect(full.categoryCounts == ["cameraProxy": 5, "audio": 2])
+
+        crowded.excludedCategories = ["cameraProxy"]
+        let quiet = DebugLogReader.buffered(crowded, buffer: buffer, redactor: DebugRedactor.standard)
+        #expect(quiet.entries.map(\.message) == ["interruption began", "call ended"])
+        #expect(quiet.categoryCounts == ["audio": 2])
+
+        var several = query(after: 0)
+        several.categories = ["audio", "cameraProxy"]
+        #expect(DebugLogReader.buffered(several, buffer: buffer, redactor: DebugRedactor.standard).matched == 7)
+    }
+
     // MARK: The endpoint
+
+    @MainActor @Test func endpointTakesCategoryListsAndReportsCounts() async throws {
+        let surface = DebugSurface()
+        let marker = "categories-\(UUID().uuidString)"
+        DebugLogger(subsystem: "pro.rave.tests.live", category: "keepMe").info("\(marker, privacy: .public)")
+        DebugLogger(subsystem: "pro.rave.tests.live", category: "dropMe").info("\(marker, privacy: .public)")
+        let reply = try await surface.call("_logs", arguments: [
+            "afterSequence": 0, "contains": .string(marker), "excludeCategory": "dropMe, other",
+        ]).get().json
+        #expect(reply?["returned"]?.intValue == 1)
+        #expect(reply?["categories"]?["keepMe"]?.intValue == 1)
+        #expect(reply?["categories"]?["dropMe"] == nil)
+        let only = try await surface.call("_logs", arguments: [
+            "afterSequence": 0, "contains": .string(marker), "category": "dropMe,keepMe",
+        ]).get().json
+        #expect(only?["returned"]?.intValue == 2)
+    }
 
     @MainActor @Test func endpointLongPollReturnsWhenALineArrives() async throws {
         let surface = DebugSurface()

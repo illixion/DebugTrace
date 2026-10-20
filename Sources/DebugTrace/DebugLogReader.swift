@@ -67,6 +67,22 @@ public struct DebugLogQuery: Sendable {
     /// Only buffer records after this sequence number; `since` is then
     /// ignored. The app's own buffer only.
     public var afterSequence: Int? = nil
+    /// More categories to keep, alongside `category`; empty keeps all.
+    public var categories: [String] = []
+    /// Categories to drop: the way to read a window that one chatty
+    /// category (a per-frame latency line) would otherwise fill.
+    public var excludedCategories: [String] = []
+
+    /// `category` and `categories` together.
+    var includedCategories: Set<String> {
+        Set(categories + (category.map { [$0] } ?? []))
+    }
+
+    func keeps(category name: String) -> Bool {
+        let included = includedCategories
+        if !included.isEmpty, !included.contains(name) { return false }
+        return !excludedCategories.contains(name)
+    }
 
     public init(since: Date, subsystems: [String], minimumLevel: DebugLogLevel = .info,
                 category: String? = nil, contains: String? = nil, limit: Int = 200) {
@@ -87,6 +103,9 @@ public struct DebugLogResult: Sendable {
     /// For the app's buffer: the newest sequence number examined, matched or
     /// not. Pass it back as `afterSequence` to read only what came after.
     public var lastSequence: Int? = nil
+    /// Matches per category, counted before `limit`, so a reader can see
+    /// which category is crowding the window and exclude it.
+    public var categoryCounts: [String: Int] = [:]
     public var truncated: Bool { matched > entries.count }
 }
 
@@ -118,6 +137,7 @@ public enum DebugLogReader {
         let limit = max(1, query.limit)
         var kept: [DebugLogEntry] = []
         var matched = 0
+        var counts: [String: Int] = [:]
         // The cursor is the newest record looked at, taken from the same
         // snapshot, so a line appended mid-read is neither skipped nor
         // returned twice.
@@ -128,17 +148,18 @@ public enum DebugLogReader {
             lastSequence = max(lastSequence, record.sequence)
             guard query.afterSequence != nil || record.date >= query.since,
                   record.level >= query.minimumLevel else { continue }
-            if let category = query.category, record.category != category { continue }
+            if !query.keeps(category: record.category) { continue }
             if !query.subsystems.isEmpty, !query.subsystems.contains(record.subsystem) { continue }
             let entry = record.entry(redactor: redactor)
             if let needle, !entry.message.lowercased().contains(needle), !entry.category.lowercased().contains(needle) {
                 continue
             }
             matched += 1
+            counts[record.category, default: 0] += 1
             kept.append(entry)
         }
         if kept.count > limit { kept.removeFirst(kept.count - limit) }
-        return DebugLogResult(entries: kept, matched: matched, lastSequence: lastSequence)
+        return DebugLogResult(entries: kept, matched: matched, lastSequence: lastSequence, categoryCounts: counts)
     }
 
     /// The unified log. An empty `subsystems` reads every subsystem in the
@@ -152,9 +173,13 @@ public enum DebugLogReader {
             clauses.append("subsystem IN %@")
             arguments.append(query.subsystems)
         }
-        if let category = query.category {
-            clauses.append("category == %@")
-            arguments.append(category)
+        if !query.includedCategories.isEmpty {
+            clauses.append("category IN %@")
+            arguments.append(Array(query.includedCategories))
+        }
+        if !query.excludedCategories.isEmpty {
+            clauses.append("NOT (category IN %@)")
+            arguments.append(query.excludedCategories)
         }
         let predicate = clauses.isEmpty ? nil : NSPredicate(format: clauses.joined(separator: " AND "), argumentArray: arguments)
         let needle = query.contains?.lowercased()
@@ -162,6 +187,7 @@ public enum DebugLogReader {
 
         var kept: [DebugLogEntry] = []
         var matched = 0
+        var counts: [String: Int] = [:]
         for case let entry as OSLogEntryLog in try store.getEntries(at: position, matching: predicate) {
             let level = DebugLogLevel(entry.level)
             guard level >= query.minimumLevel else { continue }
@@ -172,6 +198,7 @@ public enum DebugLogReader {
                 if !message.lowercased().contains(needle), !entry.category.lowercased().contains(needle) { continue }
             }
             matched += 1
+            counts[entry.category, default: 0] += 1
             kept.append(DebugLogEntry(time: DebugTime.iso(entry.date), level: level,
                                       subsystem: entry.subsystem, category: entry.category,
                                       message: message))
@@ -184,6 +211,6 @@ public enum DebugLogReader {
             DebugLogEntry(time: $0.time, level: $0.level, subsystem: $0.subsystem,
                           category: $0.category, message: redactor.redact($0.message))
         }
-        return DebugLogResult(entries: redacted, matched: matched)
+        return DebugLogResult(entries: redacted, matched: matched, categoryCounts: counts)
     }
 }

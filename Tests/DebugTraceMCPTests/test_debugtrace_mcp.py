@@ -112,6 +112,52 @@ class CallArguments(unittest.TestCase):
         self.assertIn("`endpoint` is required", result["content"][0]["text"])
 
 
+class LargeReplies(unittest.TestCase):
+    """A whole-run `_logs` read is bigger than an agent's tool result."""
+
+    def run_call(self, reply):
+        import tempfile
+        saved = (mcp.resolve, mcp.verified, mcp.request)
+        with tempfile.TemporaryDirectory() as root:
+            mcp.resolve = lambda app: {"app": app, "projectRoot": root}
+            mcp.verified = lambda session: session
+            mcp.request = lambda session, path, body=None: (200, "application/json", json.dumps(reply).encode())
+            try:
+                result = call_tool("call", {"app": "Raven", "endpoint": "_logs"})
+                body = json.loads(result["content"][0]["text"])
+                saved_text = open(body["savedTo"]).read() if "savedTo" in body else None
+            finally:
+                mcp.resolve, mcp.verified, mcp.request = saved
+        return result, body, saved_text
+
+    def test_a_large_log_reply_is_saved_as_lines_with_the_newest_inline(self):
+        lines = [f"2026-10-20T12:{i // 60:02d}:{i % 60:02d}Z I cameraProxy: latency {i} " + "x" * 80
+                 for i in range(1200)]
+        reply = {"ok": True, "data": {"source": "app", "entries": lines, "returned": 1200, "matched": 1200,
+                                      "truncated": False, "lastSequence": 1200, "categories": {"cameraProxy": 1200}}}
+        result, body, saved_text = self.run_call(reply)
+        self.assertNotIn("isError", result)
+        self.assertTrue(body["savedTo"].endswith(".log"))
+        self.assertEqual(saved_text.splitlines(), lines)
+        self.assertEqual(body["newest"], lines[-mcp.SPILL_TAIL_LINES:])
+        self.assertEqual(body["categories"], {"cameraProxy": 1200})
+        self.assertIn("excludeCategory", body["hint"])
+        self.assertLess(len(result["content"][0]["text"]), mcp.MAX_INLINE_REPLY)
+
+    def test_a_small_reply_is_returned_inline_unchanged(self):
+        reply = {"ok": True, "data": {"entries": ["one line"], "returned": 1}}
+        result, body, saved_text = self.run_call(reply)
+        self.assertIsNone(saved_text)
+        self.assertEqual(body, reply)
+
+    def test_another_large_reply_is_saved_as_json(self):
+        reply = {"ok": True, "data": {"blob": "y" * (mcp.MAX_INLINE_REPLY + 10)}}
+        _, body, saved_text = self.run_call(reply)
+        self.assertTrue(body["savedTo"].endswith(".json"))
+        self.assertEqual(json.loads(saved_text), reply)
+        self.assertEqual(body["dataKeys"], ["blob"])
+
+
 class OtherTools(unittest.TestCase):
     def test_unknown_parameter_gets_a_did_you_mean_and_the_valid_list(self):
         with Recorder() as rec:
