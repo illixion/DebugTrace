@@ -37,7 +37,7 @@ DebugTraceServer.startIfRequested()                  // dev builds from build-an
 ```swift
 import DebugTraceUI
 
-Section("Developer") { DebugTraceButton() }            // capture → review → share / upload
+Section("Developer") { DebugTraceButton() }            // opens captured; review, then send (↑) or share
 ```
 
 ## Logging

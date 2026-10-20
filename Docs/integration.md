@@ -155,7 +155,7 @@ have defaults are added to every trace.
 
 ```swift
 import DebugTraceUI
-Section("Developer") { DebugTraceButton() }     // capture → review → share / upload
+Section("Developer") { DebugTraceButton() }     // opens captured; review, then send (↑) or share
 ```
 
 The person can read every file before sending. In a release build the sheet describes the

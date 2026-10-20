@@ -1,30 +1,48 @@
 import DebugTrace
 import SwiftUI
 
-/// Capture a trace, review what is in it, then share or upload it.
+/// A trace, captured the moment this opens, laid out like a Mail draft:
+/// Cancel at the top left, an arrow that sends it at the top right, a note
+/// to write and the files to read in between.
 ///
-/// Review comes before sharing on purpose: the list shows every file and its
+/// There is no capture step. It used to be one (type a note, Capture, then
+/// Upload further down), and the note box next to a Done button read as a
+/// finished form: a note was typed, Done was pressed, and nothing was ever
+/// captured or sent, with nothing on screen to say so. So the files are ready
+/// as soon as the sheet is, sending re-captures first only if the note changed
+/// since, and dismissing a written note asks first.
+///
+/// Review still comes before sending: the list shows every file and its
 /// size, so the person sending it sees what leaves the device. That matters
 /// most for apps like RegentChat, whose logs sit next to private messages.
+///
+/// Sending closes the sheet once the server has accepted the trace. Any
+/// failure keeps it open with the reason and the arrow ready to retry, and
+/// `DebugTrace.upload` writes the outcome to the app's log either way.
 public struct DebugTraceView: View {
     private enum Phase {
-        case idle
         case capturing
         case captured(DebugTraceArchive)
         case failed(String)
     }
 
-    private enum UploadState {
+    private enum SendState {
         case none
-        case uploading
-        case done(DebugTraceUploadResult)
+        case sending
+        case sent
+        case refused(DebugTraceUploadResult)
         case failed(String)
     }
 
     private let surface: DebugSurface
+    @Environment(\.dismiss) private var dismiss
     @State private var note = ""
-    @State private var phase: Phase = .idle
-    @State private var upload: UploadState = .none
+    @State private var phase: Phase = .capturing
+    /// The note inside the archive on screen, so sending knows whether the
+    /// archive is still the one the person is about to send.
+    @State private var capturedNote = ""
+    @State private var send: SendState = .none
+    @State private var confirmingDiscard = false
 
     public init(surface: DebugSurface = .shared) {
         self.surface = surface
@@ -45,33 +63,109 @@ public struct DebugTraceView: View {
                 }
             }
 
-            Section {
-                Button {
-                    Task { await capture() }
-                } label: {
-                    if case .capturing = phase {
-                        HStack {
-                            ProgressView()
-                            Text("Capturing…")
-                        }
-                    } else {
-                        Label(isCaptured ? "Capture Again" : "Capture Trace", systemImage: "ladybug")
-                    }
-                }
-                .disabled(isCapturing)
-            }
+            statusSection
 
-            switch phase {
-            case .captured(let archive):
+            if case .captured(let archive) = phase {
                 contents(archive)
                 actions(archive)
-            case .failed(let message):
-                Section { Text(message).foregroundStyle(.red) }
-            case .idle, .capturing:
-                EmptyView()
             }
         }
         .navigationTitle("Debug Trace")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel", role: .cancel) { cancel() }
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                sendButton
+            }
+        }
+        .interactiveDismissDisabled(hasUnsentNote)
+        .confirmationDialog("Discard this report?", isPresented: $confirmingDiscard, titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { dismiss() }
+            Button("Keep Editing", role: .cancel) {}
+        } message: {
+            Text("Your note hasn't been sent.")
+        }
+        .task { await capture() }
+        .task(id: note) { await keepShareableArchiveCurrent() }
+    }
+
+    // MARK: Toolbar
+
+    @ViewBuilder
+    private var sendButton: some View {
+        if DebugTrace.canUpload {
+            Button {
+                Task { await sendTrace() }
+            } label: {
+                Label(DebugTrace.privacy == .release ? "Send to Developer" : "Upload to App Store Server",
+                      systemImage: "arrow.up")
+                    .labelStyle(.iconOnly)
+            }
+            .disabled(isCapturing || isSending || isSent)
+        } else {
+            #if !os(tvOS)
+            // Nowhere to upload to, so the arrow hands the file to the share
+            // sheet instead, which is what this button did by other means.
+            if case .captured(let archive) = phase, capturedNote == note {
+                ShareLink(item: archive.url) {
+                    Label("Send", systemImage: "arrow.up").labelStyle(.iconOnly)
+                }
+            } else {
+                Button {} label: { Label("Send", systemImage: "arrow.up").labelStyle(.iconOnly) }
+                    .disabled(true)
+            }
+            #endif
+        }
+    }
+
+    private var hasUnsentNote: Bool {
+        !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !isSent
+    }
+
+    private func cancel() {
+        if hasUnsentNote {
+            confirmingDiscard = true
+        } else {
+            dismiss()
+        }
+    }
+
+    // MARK: Status
+
+    @ViewBuilder
+    private var statusSection: some View {
+        switch (phase, send) {
+        case (_, .sending):
+            Section {
+                HStack {
+                    ProgressView()
+                    Text("Sending…")
+                }
+            }
+        case (_, .sent):
+            Section {
+                Label("Sent", systemImage: "checkmark.circle").foregroundStyle(.green)
+            }
+        case (_, .refused(let result)):
+            Section {
+                Text("Not sent. The server refused it (HTTP \(result.statusCode))\(result.reason.map { ": \($0)" } ?? "").")
+                    .foregroundStyle(.red)
+            }
+        case (_, .failed(let message)):
+            Section { Text(message).foregroundStyle(.red) }
+        case (.capturing, .none):
+            Section {
+                HStack {
+                    ProgressView()
+                    Text("Collecting logs…")
+                }
+            }
+        case (.failed(let message), .none):
+            Section { Text(message).foregroundStyle(.red) }
+        case (.captured, .none):
+            EmptyView()
+        }
     }
 
     @ViewBuilder
@@ -97,53 +191,25 @@ public struct DebugTraceView: View {
         }
     }
 
+    /// Sharing stays as the second way out, for a trace that should go
+    /// somewhere other than the upload destination (AirDrop to the Mac, say).
     @ViewBuilder
     private func actions(_ archive: DebugTraceArchive) -> some View {
-        Section {
-            #if !os(tvOS)
-            ShareLink(item: archive.url) {
-                Label("Share…", systemImage: "square.and.arrow.up")
-            }
-            #endif
-            if DebugTrace.canUpload {
-                Button {
-                    Task { await send(archive) }
-                } label: {
-                    Label(DebugTrace.privacy == .release ? "Send to Developer" : "Upload to App Store Server",
-                          systemImage: "icloud.and.arrow.up")
-                }
-                .disabled(isUploading)
-                uploadStatus
-            }
-        } footer: {
-            #if os(tvOS)
-            if !DebugTrace.canUpload {
+        #if os(tvOS)
+        if !DebugTrace.canUpload {
+            Section {} footer: {
                 Text("This build has no upload destination, and tvOS has no share sheet. Fetch it over the debug server instead: /_traces/\(archive.id).zip")
             }
-            #endif
         }
-    }
-
-    @ViewBuilder
-    private var uploadStatus: some View {
-        switch upload {
-        case .none:
-            EmptyView()
-        case .uploading:
-            HStack {
-                ProgressView()
-                Text("Uploading…")
+        #else
+        if DebugTrace.canUpload, capturedNote == note {
+            Section {
+                ShareLink(item: archive.url) {
+                    Label("Share Instead…", systemImage: "square.and.arrow.up")
+                }
             }
-        case .done(let result):
-            if result.accepted {
-                Label("Uploaded", systemImage: "checkmark.circle").foregroundStyle(.green)
-            } else {
-                Text("Server refused it (HTTP \(result.statusCode))\(Self.reason(result).map { ": \($0)" } ?? "")")
-                    .foregroundStyle(.red)
-            }
-        case .failed(let message):
-            Text(message).foregroundStyle(.red)
         }
+        #endif
     }
 
     private var isCapturing: Bool {
@@ -151,40 +217,74 @@ public struct DebugTraceView: View {
         return false
     }
 
-    private var isCaptured: Bool {
-        if case .captured = phase { return true }
+    private var isSending: Bool {
+        if case .sending = send { return true }
         return false
     }
 
-    private var isUploading: Bool {
-        if case .uploading = upload { return true }
+    private var isSent: Bool {
+        if case .sent = send { return true }
         return false
     }
 
-    private func capture() async {
+    private var currentArchive: DebugTraceArchive? {
+        if case .captured(let archive) = phase { return archive }
+        return nil
+    }
+
+    // MARK: Capture and send
+
+    /// Builds an archive holding the note as it is now.
+    @discardableResult
+    private func capture() async -> DebugTraceArchive? {
+        let noteNow = note
         phase = .capturing
-        upload = .none
         do {
-            phase = .captured(try await DebugTrace.capture(note: note, surface: surface))
+            let archive = try await DebugTrace.capture(note: noteNow, surface: surface)
+            phase = .captured(archive)
+            capturedNote = noteNow
+            return archive
         } catch {
-            phase = .failed("Capture failed: \(error)")
+            phase = .failed("Couldn't collect the logs: \(error.localizedDescription)")
+            return nil
         }
     }
 
-    private func send(_ archive: DebugTraceArchive) async {
-        upload = .uploading
-        do {
-            upload = .done(try await DebugTrace.upload(archive))
-        } catch {
-            upload = .failed("Upload failed: \(error.localizedDescription)")
-        }
+    /// Without an upload destination the arrow is a `ShareLink`, which hands
+    /// over whatever file exists when it is tapped, so the archive has to hold
+    /// the note before then. A pause in typing re-captures. With a destination
+    /// sending re-captures itself, and this does nothing.
+    private func keepShareableArchiveCurrent() async {
+        guard !DebugTrace.canUpload, currentArchive != nil, note != capturedNote else { return }
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled, !isCapturing else { return }
+        await capture()
     }
 
-    /// The store answers `{"error": "why"}`; DebugTrace's own server
-    /// `{"error": {"message": "why"}}`.
-    private static func reason(_ result: DebugTraceUploadResult) -> String? {
-        let error = result.response?["error"]
-        return error?.stringValue ?? error?["message"]?.stringValue
+    private func sendTrace() async {
+        send = .sending
+        var archive = currentArchive
+        if archive == nil || capturedNote != note {
+            archive = await capture()
+        }
+        guard let archive else {
+            send = .failed("Not sent: the logs couldn't be collected.")
+            return
+        }
+        do {
+            let result = try await DebugTrace.upload(archive)
+            guard result.accepted else {
+                send = .refused(result)
+                return
+            }
+            send = .sent
+            // Long enough to read the tick, then out of the way, as a sent
+            // mail is.
+            try? await Task.sleep(for: .seconds(1))
+            dismiss()
+        } catch {
+            send = .failed("Not sent: \(error.localizedDescription)")
+        }
     }
 
     private static func size(_ bytes: Int) -> String {
@@ -211,13 +311,9 @@ public struct DebugTraceButton: View {
             Label(title, systemImage: "ladybug")
         }
         .sheet(isPresented: $presented) {
+            // The view brings its own Cancel and send arrow.
             NavigationStack {
                 DebugTraceView(surface: surface)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { presented = false }
-                        }
-                    }
             }
         }
     }

@@ -24,7 +24,7 @@ A verifier must reject any file not listed in the manifest.
   appstore server (`~/Projects/appstore/server.js`).
 - The upload is a POST of the zip body, `Content-Type: application/zip`, with
   `X-DebugTrace-Id` and `X-DebugTrace-Key-Id` headers, to `POST /api/traces`. The store
-  answers `{error: "why"}` on refusal; `DebugTraceView` shows that reason. Verified traces
+  answers `{error: "why"}` on refusal; `DebugTraceView` shows that reason and stays open to retry, and every outcome (sent, refused, no answer) is also a `DebugTrace` log line in the app. Verified traces
   land unpacked in `~/Projects/appstore/data/traces/<traceId>/files/`.
 
 **OS diagnostics (MetricKit)** (`DebugCrashReports`): `DebugTrace.configure` subscribes to MetricKit

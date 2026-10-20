@@ -187,12 +187,33 @@ public enum DebugTrace {
             request.setValue(keyId, forHTTPHeaderField: "X-DebugTrace-Key-Id")
         }
         request.timeoutInterval = 60
-        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: archive.url)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.upload(for: request, fromFile: archive.url)
+        } catch {
+            // The case that used to leave no trace anywhere: the request never
+            // got an answer, so the store has nothing to log either.
+            mark("_trace.uploadFailed", "\(archive.id, privacy: .public): \(String(describing: error), privacy: .public)")
+            log.error("trace \(archive.id, privacy: .public) upload failed: \(error.localizedDescription, privacy: .public)")
+            throw error
+        }
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let body = (try? JSONValue.parse(data)) ?? (data.isEmpty ? nil : .string(String(decoding: data.prefix(2_000), as: UTF8.self)))
+        let result = DebugTraceUploadResult(statusCode: status, accepted: (200..<300).contains(status), response: body)
         mark("_trace.uploaded", "\(archive.id, privacy: .public) → \(status)")
-        return DebugTraceUploadResult(statusCode: status, accepted: (200..<300).contains(status), response: body)
+        if result.accepted {
+            log.info("trace \(archive.id, privacy: .public) uploaded")
+        } else {
+            log.error("trace \(archive.id, privacy: .public) refused: HTTP \(status, privacy: .public) \(result.reason ?? "", privacy: .public)")
+        }
+        return result
     }
+
+    /// Upload outcomes, in the app's own log so they reach its console and
+    /// the next trace whether or not anyone was looking at the sheet.
+    private static let log = DebugLogger(subsystem: Bundle.main.bundleIdentifier ?? "DebugTrace",
+                                         category: "DebugTrace")
 }
 
 extension DebugTrace {
@@ -232,4 +253,11 @@ public struct DebugTraceUploadResult: Codable, Sendable {
     public let statusCode: Int
     public let accepted: Bool
     public let response: JSONValue?
+
+    /// Why the server refused it. The store answers `{"error": "why"}`;
+    /// DebugTrace's own server `{"error": {"message": "why"}}`.
+    public var reason: String? {
+        let error = response?["error"]
+        return error?.stringValue ?? error?["message"]?.stringValue
+    }
 }
