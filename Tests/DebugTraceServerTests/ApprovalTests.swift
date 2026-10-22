@@ -18,9 +18,11 @@ import Testing
         var mostOnScreen = 0
     }
 
+    /// Every server here answers its prompts in code, so none chimes: the chime is
+    /// for a person at a device, and a test run would otherwise ring on every prompt.
     func serve(_ approval: DebugApproval, timeout: Duration = .seconds(5)) async throws -> (DebugTraceServer, URL) {
         let server = DebugTraceServer(surface: DebugSurface(), configuration: .init(
-            ports: 0...0, binding: .loopback, authentication: .token("t"), approval: approval, approvalTimeout: timeout))
+            ports: 0...0, binding: .loopback, authentication: .token("t"), approval: approval, approvalTimeout: timeout, approvalSound: false))
         let port = try await server.start()
         return (server, URL(string: "http://127.0.0.1:\(port)")!)
     }
@@ -215,7 +217,8 @@ import Testing
         var purposes: [DebugApprovalRequest.Purpose] = []
         let server = DebugTraceServer(surface: surface, configuration: .init(
             ports: 0...0, binding: .loopback, authentication: .token("t"),
-            approval: .custom { request in purposes.append(request.purpose); return request.purpose == .access ? .allowOnce : .deny }))
+            approval: .custom { request in purposes.append(request.purpose); return request.purpose == .access ? .allowOnce : .deny },
+            approvalSound: false))
         let base = URL(string: "http://127.0.0.1:\(try await server.start())")!
         defer { server.stop() }
         func get(_ name: String) async throws -> (Int, JSONValue) {
@@ -247,7 +250,8 @@ import Testing
             approval: .custom { request in
                 asked.append((request.purpose, request.detail))
                 return request.purpose == .access ? .allowOnce : .deny
-            }))
+            },
+            approvalSound: false))
         let base = URL(string: "http://127.0.0.1:\(try await server.start())")!
         defer { server.stop() }
         var request = URLRequest(url: base.appendingPathComponent("screenshot"))
@@ -266,7 +270,8 @@ import Testing
         surface.register(.command("_other", "something else") { _ in ["ok": true] })
         let server = DebugTraceServer(surface: surface, configuration: .init(
             ports: 0...0, binding: .loopback, authentication: .token("t"),
-            approval: .custom { request in request.purpose == .access ? .allowOnce : .deny }))
+            approval: .custom { request in request.purpose == .access ? .allowOnce : .deny },
+            approvalSound: false))
         let base = URL(string: "http://127.0.0.1:\(try await server.start())")!
         defer { server.stop() }
         func post(_ name: String) async throws -> (Int, JSONValue) {
