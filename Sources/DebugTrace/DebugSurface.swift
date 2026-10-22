@@ -384,7 +384,7 @@ public final class DebugSurface {
             parameters: [
                 .string("note", "what was being investigated; stored as note.txt"),
                 .boolean("upload", "also upload it to the store", default: false),
-                .integer("logMinutes", "minutes of log history to include", default: 30, range: 1...1_440),
+                .integer("logMinutes", "minutes of unified-log history to include (system-log.txt); the app's own log is always the whole run", default: 30, range: 1...1_440),
             ],
             timeout: .seconds(120)
         ) { [weak self] arguments in

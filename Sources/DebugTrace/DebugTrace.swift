@@ -20,7 +20,8 @@ public struct DebugTraceConfiguration: Sendable {
     /// user data the app never chose to log — so an app whose frameworks may
     /// log people (a messenger's call SDK) sets this false.
     public var includesSystemLog: Bool?
-    /// How much log history a trace includes.
+    /// How much unified-log history a trace includes (`system-log.txt`). The
+    /// app's own log (`logs.txt`) is always the whole in-memory buffer.
     public var logWindowSeconds: Int
     public var maxLogEntries: Int
     public var redactor: DebugRedactor

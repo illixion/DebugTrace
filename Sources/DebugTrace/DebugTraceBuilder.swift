@@ -98,7 +98,7 @@ enum DebugTraceBuilder {
         }
 
         let window = logWindowSeconds ?? configuration.logWindowSeconds
-        files.append(("logs.txt", Data(bufferText(configuration: configuration, windowSeconds: window).utf8)))
+        files.append(("logs.txt", Data(bufferText(configuration: configuration).utf8)))
         if configuration.resolvedIncludesSystemLog {
             files.append(("system-log.txt", Data(await systemLogText(configuration: configuration, windowSeconds: window).utf8)))
         }
@@ -170,13 +170,17 @@ enum DebugTraceBuilder {
                                  manifest: manifest, textFiles: textFiles)
     }
 
-    private static func bufferText(configuration: DebugTraceConfiguration, windowSeconds: Int) -> String {
-        let query = DebugLogQuery(since: Date().addingTimeInterval(-Double(windowSeconds)), subsystems: [],
+    /// The whole in-memory buffer, not the time window: the buffer is already
+    /// bounded, and a problem that started hours before the capture (a
+    /// connection that halted overnight, then sat silent) only shows in the
+    /// lines from back then. The window bounds the unified-log scan alone.
+    private static func bufferText(configuration: DebugTraceConfiguration) -> String {
+        let query = DebugLogQuery(since: .distantPast, subsystems: [],
                                   minimumLevel: .debug, limit: configuration.maxLogEntries)
         let logs = DebugLogReader.buffered(query, redactor: configuration.redactor)
         let stats = DebugLogBuffer.shared.stats
         var header = [
-            "# the app's own log, last \(windowSeconds / 60) min, privacy mode \(stats.privacy.rawValue)",
+            "# the app's own log, this whole run, privacy mode \(stats.privacy.rawValue)",
             "# \(logs.entries.count) entries\(logs.truncated ? " (newest kept of \(logs.matched))" : ""); debug lines \(stats.capturesDebug ? "kept" : "not kept")",
         ]
         if stats.evicted > 0 {
