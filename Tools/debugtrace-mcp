@@ -88,7 +88,8 @@ INSTRUCTIONS = (
     "`build-and-sign --run --mcp --inject`; no need to ask the user in chat first, the device's own "
     "\"Allow code changes?\" prompt is the check). Call it rather than predicting an edit can't go live "
     "(a refused call applies nothing and says what to do instead), and read `warnings` in the reply: an edit "
-    "can be accepted yet change nothing. "
+    "can be accepted yet change nothing. What a patch adds stays reachable from later patches and `run`. A change to a SwiftUI "
+    "view's structure (a modifier added or removed) is refused unless a `.rebuildsOnPatch()` covers that view; values patch freely. "
     "`inject` with `run` evaluates Swift in the live app. An --inject build runs Swift code about 25-35% "
     "slower, so measure performance on a normal build.\n"
     "When one app runs on two devices, address it as bundleId@device (com.example.app@ixPhone)."
@@ -131,13 +132,14 @@ TOOLS = [
     },
     {
         "name": "inject",
-        "description": "Change the running app's code without rebuilding. Edit the Swift source file normally, then call this with no arguments: it finds the files that changed since the last injection, replaces the changed function and computed-property bodies in the live process, adds new methods, and reports what it did and how long it took (usually a few seconds). The app keeps its state. Needs an app launched with `build-and-sign --run --mcp --inject` (it embeds the patch runtime; the app needs no change). The device asks the person to allow every patch (each `inject` call, `run` included); if the reply says it is waiting, ask them to tap Allow, then call again. A patch cannot change a type's header (inheritance, generics), add an instance stored property, or change an initializer or protocol requirement: the reply lists each refusal with what to do instead, and nothing is applied. Most type changes still go live: new types (top-level or nested), `static let`s and typed `let name: T = value` constants are carried, and to change what a type is, leave it, write the new one as a new type and patch its caller. Rebuild only when that is not possible. Read `warnings` in the reply: an edit can be accepted yet change nothing (a reordered enum, an added `@MainActor` or `final`, a new signature whose old callers are untouched). Don't decide beforehand that an edit can't go live (a new property, a changed type): call `inject`, since a refused call applies nothing and says what to do instead. With no `files` it diffs every changed source file, including ones another agent edited in a shared package, and a refusal in any of them blocks the rest: pass `files` with just yours. Code inside #if is fine: each #if is evaluated with the flags the app was built with, and only the branch it runs is patched. A method a patch adds is callable from patched code, not from `run`. Optional `run` is a Swift function body (it must `return` a value) evaluated on the main actor afterwards, with the app's code in scope; its result comes back as `output`. Code you edit stays edited on disk, so the next normal build has the change too.",
+        "description": "Change the running app's code without rebuilding. Edit the Swift source file normally, then call this with no arguments: it finds the files that changed since the last injection, replaces the changed function and computed-property bodies in the live process, adds new methods, and reports what it did and how long it took (usually a few seconds). The app keeps its state. Needs an app launched with `build-and-sign --run --mcp --inject` (it embeds the patch runtime; the app needs no change). The device asks the person to allow every patch (each `inject` call, `run` included); if the reply says it is waiting, ask them to tap Allow, then call again. A patch cannot change a type's header (inheritance, generics), add an instance stored property, or change an initializer or protocol requirement: the reply lists each refusal with what to do instead, and nothing is applied. Most type changes still go live: new types (top-level or nested), `static let`s and typed `let name: T = value` constants are carried, and to change what a type is, leave it, write the new one as a new type and patch its caller. What an earlier patch added (a method, a static, a type) stays part of the app: later patches of any file and `run` use it, change its body, make a static computed or remove it, and it keeps one storage. A SwiftUI view's structure is a type: adding or removing a modifier, or changing which views a branch or toolbar holds, is refused, because the app crashes when SwiftUI later reattaches the old view (a tab switch); values (text, colors, numbers, conditions) patch freely. Under a `.rebuildsOnPatch()` that covers the view, retry with `allowViewTypeChange: true`. Rebuild only when that is not possible. Read `warnings` in the reply: an edit can be accepted yet change nothing (a reordered enum, an added `@MainActor` or `final`, a new signature whose old callers are untouched). Don't decide beforehand that an edit can't go live (a new property, a changed type): call `inject`, since a refused call applies nothing and says what to do instead. With no `files` it diffs every changed source file, including ones another agent edited in a shared package, and a refusal in any of them blocks the rest: pass `files` with just yours. Code inside #if is fine: each #if is evaluated with the flags the app was built with, and only the branch it runs is patched. Optional `run` is a Swift function body (it must `return` a value) evaluated on the main actor afterwards, with the app's code in scope, private members and what patches added included; its result comes back as `output`. Code you edit stays edited on disk, so the next normal build has the change too.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "app": {"type": "string", "description": "app name or bundle id, with @device when it runs on several (Hypnos@ixPhone); optional when only one app is running"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "source files to inject, absolute or relative to the project root; default: every file that differs from what the app is running"},
                 "run": {"type": "string", "description": "Swift function body to evaluate after patching; must return a value, e.g. `return player.position`"},
+                "allowViewTypeChange": {"type": "boolean", "description": "only after a refusal for a changed SwiftUI view type, when a `.rebuildsOnPatch()` or `.reopensWindowOnPatch(…)` sits above every place that view is shown (they make it again after the patch, which is safe); default false"},
             },
             "additionalProperties": False,
         },
@@ -688,6 +690,15 @@ def patch_warnings(plan):
             for warning in report.get("warnings", [])]
 
 
+def commit_plan(session, directory, plan):
+    """Records the patch as live: its files become what the app runs, and its modules join the ledger
+    that later patches and `run` snippets import (so what it added stays reachable)."""
+    command = ["commit", "--dir", directory, *sum((["--file", f] for f in plan.get("commit") or []), [])]
+    if plan.get("record"):
+        command += ["--record", plan["record"]]
+    run_inject_tool(session, *command)
+
+
 def tool_inject(arguments):
     session = verified(resolve(arguments.get("app")))
     directory = session.get("injectDir")
@@ -716,6 +727,11 @@ def tool_inject(arguments):
         command += ["--file", name]
     if arguments.get("run"):
         command += ["--run", arguments["run"]]
+    allow = arguments.get("allowViewTypeChange", False)
+    if not isinstance(allow, bool):
+        raise ToolError("`allowViewTypeChange` must be true or false", "e.g. {\"allowViewTypeChange\": true}")
+    if allow:
+        command.append("--allow-view-type-change")
     plan, code = run_inject_tool(session, *command)
     if code != 0 or not plan.get("ok"):
         return text_result(plan, is_error=True)
@@ -725,7 +741,7 @@ def tool_inject(arguments):
         # for this build (a tvOS-only block, say). Say so, and record the file as current so the same
         # edit is not reported again by the next call.
         if plan.get("commit"):
-            run_inject_tool(session, "commit", "--dir", directory, *sum((["--file", f] for f in plan["commit"]), []))
+            commit_plan(session, directory, plan)
         return text_result({"ok": True, "applied": [], "nothingToPatch": True,
                             **({"warnings": patch_warnings(plan)} if patch_warnings(plan) else {}),
                             "note": "no function or computed-property body changed in code this build compiles, so nothing was sent "
@@ -760,8 +776,8 @@ def tool_inject(arguments):
         data = reply.get("data") or {}
         if data.get("output") is not None:
             output = data["output"]
-    if plan.get("commit"):
-        run_inject_tool(session, "commit", "--dir", directory, *sum((["--file", f] for f in plan["commit"]), []))
+    if plan.get("commit") or plan.get("record"):
+        commit_plan(session, directory, plan)
     summary = {"ok": True, "applied": loaded}
     for relative, report in (plan.get("files") or {}).items():
         summary.setdefault("patched", []).extend(f"{relative}: {name}" for name in report.get("patched", []))
@@ -797,6 +813,7 @@ ALIASES = {
     "arguments": ("args", "params", "parameters", "input", "payload", "body"),
     "files": ("file", "paths", "path", "sources"),
     "run": ("code", "snippet", "eval", "script", "swift", "expression"),
+    "allowViewTypeChange": ("allow_view_type_change", "allowTypeChange", "allowViewTypeChanges"),
 }
 
 

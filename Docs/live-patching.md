@@ -15,6 +15,10 @@ inject                             the `apps` MCP tool: patches what changed sin
 inject {run: "return model.speed"} also evaluates a Swift function body afterwards, result in `output`
 ```
 
+Edit and inject as often as you like: **what a patch added is part of the running app from then on.** A later
+patch of any file, and a `run` snippet, can call a method an earlier patch added, read its statics, use and change
+the types it added, change those methods' bodies, turn its statics into computed properties, or remove them.
+
 **How it works.** The app is built with `ENABLE_TESTABILITY=YES` and `-Xfrontend
 -enable-implicit-dynamic -enable-private-imports`, which makes every function replaceable and lets
 a patch reach `private` members. For each changed file `Tools/debugtrace-inject/Rewriter` (a
@@ -28,14 +32,35 @@ through `_inject`. Later patches override earlier ones; a function changed back 
 with its original body, because the diff is against the last-injected state (`build/inject/live/`),
 not the build. A relaunch (`_patches` empty) resets that state to the build.
 
+**Every patch is a module, and later ones import it.** A patch compiles as `DebugTracePatch_<module>_<n>` (`n`
+never reused while the app runs) and keeps its `.swiftmodule` in `build/inject/patches/`; the ledger
+`build/inject/patches.json` lists each patch the app loaded, per source file, and what it declared. Each later
+patch imports them all (`@_private(sourceFile:)` for its own file's earlier patches, `@testable` for the rest; a
+package's patch imports only that package's), and so does a `run` snippet. What a patch added therefore exists
+**once**, in the patch that added it: patch modules are built with the same implicit-dynamic flags, so a later
+change to an added method's body is a `@_dynamicReplacement` of it, like any app function. A static a patch carries
+is declared `dynamic` (implicit dynamic leaves stored properties direct), so a later patch can make it a computed
+property by replacing its accessors, and every patch reads the one storage. Removing something only a patch had is
+accepted (it stays in its dylib, unused), and putting it back replaces the earlier one rather than declaring it
+twice; a type a patch added and a later one removed can't be declared again (rename it). Until 2026-10-24 each
+patch compiled against the app alone, so a later patch of another file, or a `run`, could not see what a patch had
+added, a re-patch of the same file restated its methods but lost its statics and types, and a patch-added static
+could neither become computed nor be removed (found patching Madeira on a Vision Pro; tests:
+`Tests/DebugTraceMCPTests/test_inject_end_to_end.py`, which patches a running macOS process). A file whose earlier
+patches predate the ledger (the app was patched by an older `debugtrace-inject`) still gets the old restating
+patch (`cumulative` in the report).
+
 **What a patch cannot do**, and the reply says what to do instead and applies **nothing** (never half):
 a type's header (inheritance, generics), an added or removed instance stored property or a changed initial
-value, initializers, protocol requirements, new top-level declarations other than types (a global function or
-`let` the rest of the app must see). **Most edits that touch a type still go live**, so check before
-promising a rebuild:
+value, a stored property of the build turned computed, initializers, protocol requirements, new top-level
+declarations other than types (a global function or `let` the rest of the app must see), and the type a `some …`
+result returns (a SwiftUI view's structure: see [below](#changing-a-swiftui-views-structure)). The same holds for
+what an earlier patch added: once loaded, its types' layout is fixed like the build's. **Most edits that touch a
+type still go live**, so check before promising a rebuild:
 
 - a **new type**, top-level or nested in an existing type, comes along whole;
-- a new `static let`/`static var` with a value is carried (extensions may hold statics);
+- a new `static let`/`static var` with a value is carried (extensions may hold statics), as `dynamic` storage that
+  later patches share, may make computed, or may remove;
 - a new `let name: Type = value` becomes a computed property in the patch (re-evaluated per read, so keep
   the value pure; only patched code can see it; a `var`, or a `let` without a type, is refused);
 - **new per-instance state** (a `@State`, a `var`) on a type the app has: an instance's layout is fixed, so
@@ -85,7 +110,12 @@ App Store build, has no such file. Layers of opt-out: don't pass `--inject`;
 `register()` still works for an app that wants it compiled in. `--inject` also sets
 `DEAD_CODE_STRIPPING=NO`. Verified on the real xrTimer (28 s build+deploy, no source change).
 
-**Seeing whether it is on, and patching twice.** `apps` lists `inject: {ready: true | false | "unknown"}` per app without contacting the app. A live console session record provides the `injectDir`; if a shell runner reaps the console streamer while the app remains active, Bonjour reattaches that record only when bundle id, device and build key id match. A Bonjour app with no matching record stays `unknown`, and dormant records are not listed unless the matching build advertises. A method an earlier patch added exists only in that patch's dylib, so it cannot be a `@_dynamicReplacement` target; when the live file holds such a method the rewriter (given `--built`, the file as built) restates the file's whole accumulated patch in the new dylib (added methods copied again, every function that differs from the build replaced again), and the report says `cumulative`. Types an earlier patch added are not restated.
+**Seeing whether it is on.** `apps` lists `inject: {ready: true | false | "unknown"}` per app without contacting the app. A live console session record provides the `injectDir`; if a shell runner reaps the console streamer while the app remains active, Bonjour reattaches that record only when bundle id, device and build key id match. A Bonjour app with no matching record stays `unknown`, and dormant records are not listed unless the matching build advertises.
+
+**`run` sees what patches see.** A snippet compiles against the app module with an `@_private(sourceFile:)` import
+per source file, so it reaches `private` members (`TouchControlsHost.window?.isHidden = false`), and against every
+loaded patch the same way. Two files' `private` members with the same name are then both in scope; qualify, or
+reach one through a patched method. It costs nothing measurable (400 imports type-check as fast as one).
 
 **Costs to know.** Implicit-dynamic makes every call to a replaceable function indirect and blocks
 inlining, so an `--inject` build is not the shipping binary's performance: Oneiros spent 28-35% more
@@ -104,7 +134,12 @@ replaceable functions are `hidden` and loading fails with "symbol not found in f
 separately; an unsigned or ad-hoc dylib is refused ("missing code signature") while one signed
 with the dev cert after install loads, including from the app's `tmp/`; an incremental build prints
 no compile command for an up-to-date module, so `capture` keeps what an earlier build recorded
-(`rm -rf build/DerivedData-inject` if the record is missing).
+(`rm -rf build/DerivedData-inject` if the record is missing). `-enable-implicit-dynamic` makes functions and
+computed properties replaceable but not stored ones: `@_dynamicReplacement(for:)` of a stored static compiles and
+silently replaces nothing, hence `dynamic` on the statics a patch carries. The mangler abbreviates repeated words in
+an identifier, so a replacement's name is not a substring of its symbol: demangle first. And the rewriter binary is
+named after a hash of its sources (`~/.local/state/debugtrace/bin/debugtrace-rewrite-<hash>`), so a worktree and the
+main checkout never run each other's.
 
 ## Making SwiftUI redraw after a patch
 
@@ -173,6 +208,8 @@ Edits like these are accepted, so `inject` replies `ok` with a `warnings` list (
 | `@MainActor`, `nonisolated`, `final`, `override` or another attribute changed | the body is replaced, the declaration is not: an edit that changes only that does nothing |
 | stored properties or enum cases reordered | the app keeps its order (layout, tags, `allCases`); a patch compiles against the app's own types, so nothing crashes |
 
+| the initial value of a static an earlier patch added changed | the running app keeps that storage and its current value; assign the new value from a patched method or `run` |
+
 Adding, removing or changing an enum case is refused (`case x` in `because`), not warned. A warning that
 the edit is the one you made means it did **not** take effect; rebuild, or restructure as the entry says.
 
@@ -180,6 +217,45 @@ the edit is the one you made means it did **not** take effect; rebuild, or restr
 under `~/Projects`, the `apps` MCP `instructions` and the `inject` tool description (`Tools/debugtrace-mcp`) say it
 at the point of use, and the refusal and warning texts (`Tools/debugtrace-inject`) say it per edit. When behavior
 changes, change the page and those summaries together.
+
+## Changing a SwiftUI view's structure
+
+A view's structure is its type: `Text("a")` and `Text("a").padding()` are different types, and so are the two
+branches of an `if` holding different views. A patch can change values inside a view freely (text, colors,
+numbers, the conditions of an existing `if`) but **not the type**, and `inject` refuses an edit that changes it,
+naming the declaration and both types (`was`, `now`).
+
+Why, measured 2026-10-24. In an `--inject` build every replaceable `some View` result is erased (SwiftUI's `View`
+declares `@_typeEraser`): the build and each patch hand their view to `AnyView(erasing:)`, which wraps it in SwiftUI's
+`DebugReplaceableView`. That is why a structural edit **draws** after the patch, and why Madeira's
+`VisionWindowOpener.body(content:)` gaining an `.overlay` looked fine on the Vision Pro. But each view node SwiftUI
+already made keeps the type it was made with, and when SwiftUI reattaches such a node it force-casts:
+Apparition (tvOS) crashed on the first tab switch after its toolbar `Label` gained `.fixedSize()`, with "Could not
+cast value of type DebugReplaceableViewStorage<…new…> to DebugReplaceableViewStorage<…old…>"
+(`DebugReplaceableViewChild.updateValue()`). Reproduced on a tvOS 27 simulator with Apparition's shape (a `TabView`
+of `NavigationStack`s with a toolbar): `.fixedSize()`, `.labelStyle(.titleOnly)` and a wrapping `VStack` each
+crashed on the tab switch; changing the button's text did not; and the same type changes survived repeated tab
+switches when the view's identity was renewed right after the patch (`.id`, which `.rebuildsOnPatch()` does). In a
+plain `NSHostingView` on macOS the type changes redrew without crashing, so "it drew" proves nothing.
+
+Other opaque results are not erased (`some Scene`, `some ToolbarContent`, `some Commands`, `some Shape`,
+`some ShapeStyle`, `some Gesture`, your own protocols), and there the running app keeps the type it resolved first
+(it is cached in the conformance's witness table): a new type is read as the old one, which crashes or draws stale
+content. Those changes are refused outright.
+
+What to do instead:
+
+- change values, not structure; a new piece of UI can go in a **new view type** whose body you write once, then
+  change only its values (adding that type to an existing body still changes the body's type);
+- if a `.rebuildsOnPatch()` (or `.reopensWindowOnPatch(…)`) covers **every** place the view is shown, it is made again
+  after the patch, which is safe: call `inject` again with `allowViewTypeChange: true` (the reply still warns, and
+  `@State` under the modifier resets). `@PatchRefresh` does not help: it re-runs the same node;
+- otherwise rebuild with `build-and-sign --run --mcp --inject`.
+
+How it is checked: for each replaced function or computed property whose result is `some …`, `debugtrace-inject`
+compiles the patch to SILGen twice, alongside the real compile, as it is and with the old bodies, and compares the
+type handed to `AnyView(erasing:)` (or, for a result nothing erases, the type the function returns). The check costs
+no wall time (it runs in parallel). If the old body no longer type-checks, the patch goes through with a warning.
 
 ## When an edit patches nothing
 

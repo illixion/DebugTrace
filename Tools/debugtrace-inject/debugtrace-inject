@@ -15,10 +15,16 @@ State lives in <project>/build/inject (build-and-sign passes it as --out):
     modules.json   per module: the compiler arguments, its sources, where it was built
     build/         the sources as the build compiled them
     live/          the sources as the running app has them (build/ plus what was injected)
+    patches.json   the ledger: every patch the running app loaded, its module and what it declared
+    patches/       those patches' .swiftmodule files
 
 A patch is diffed against live/, not build/: a function the agent changed and then
 changed back differs from the injected version, so it is replaced again and the app
 returns to the original behaviour. When the app is relaunched, live/ is reset to build/.
+
+Every patch is its own module (DebugTracePatch_<module>_<n>), and later patches and `run`
+snippets import the earlier ones, so what a patch added (a method, a static, a type) is
+used, replaced and read as one declaration with one storage, never copied.
 """
 
 import argparse
@@ -37,7 +43,18 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REWRITER_DIR = os.path.join(HERE, "Rewriter")
 REWRITER_SOURCES = [os.path.join(REWRITER_DIR, name) for name in ("main.swift", "BuildConfig.swift")]
 STATE_HOME = os.path.expanduser(os.environ.get("XDG_STATE_HOME") or "~/.local/state")
-REWRITER_BIN = os.path.join(STATE_HOME, "debugtrace", "bin", "debugtrace-rewrite")
+
+
+def _rewriter_bin():
+    """Named after its sources, so checkouts (a worktree beside the main one) never run each other's rewriter."""
+    digest = hashlib.sha256()
+    for path in REWRITER_SOURCES:
+        with open(path, "rb") as handle:
+            digest.update(handle.read())
+    return os.path.join(STATE_HOME, "debugtrace", "bin", f"debugtrace-rewrite-{digest.hexdigest()[:12]}")
+
+
+REWRITER_BIN = _rewriter_bin()
 BAS = os.environ.get("DEBUGTRACE_BAS") or os.path.expanduser("~/bin/build-and-sign")
 
 # Arguments of the build's own compile command that a patch compile must not carry.
@@ -142,6 +159,7 @@ def command_capture(options):
     state["root"] = options.root
     for sub in ("build", "live"):
         shutil.rmtree(os.path.join(out, sub), ignore_errors=True)
+    clear_ledger(out)
     every = sorted({p for m in state["modules"].values() for p in m["files"]
                     if os.path.isfile(p) and "/DerivedSources/" not in p and "/DerivedData/" not in p})
     snapshot(options.root, every, os.path.join(out, "build"))
@@ -166,9 +184,7 @@ def load_state(directory):
 
 def rewriter():
     """The SwiftSyntax tool, built on first use from the toolchain's own SwiftSyntax."""
-    stale = (not os.path.exists(REWRITER_BIN)
-             or os.path.getmtime(REWRITER_BIN) < max(os.path.getmtime(f) for f in REWRITER_SOURCES))
-    if not stale:
+    if os.path.exists(REWRITER_BIN):
         return REWRITER_BIN
     swiftc = subprocess.run(["xcrun", "--find", "swiftc"], capture_output=True, text=True).stdout.strip()
     host = os.path.join(os.path.dirname(os.path.dirname(swiftc)), "lib", "swift", "host")
@@ -176,9 +192,10 @@ def rewriter():
     libraries = ["-lSwiftSyntax", "-lSwiftParser", "-lSwiftIfConfig", "-lSwiftDiagnostics", "-lSwiftOperators"]
     build = subprocess.run(
         ["xcrun", "swiftc", "-O", *REWRITER_SOURCES, "-module-name", "debugtrace_rewrite", "-I", host, "-L", host,
-         *libraries, "-Xlinker", "-rpath", "-Xlinker", host, "-o", REWRITER_BIN], capture_output=True, text=True)
+         *libraries, "-Xlinker", "-rpath", "-Xlinker", host, "-o", REWRITER_BIN + ".partial"], capture_output=True, text=True)
     if build.returncode != 0:
         raise Failure("could not build the patch rewriter", "this needs Xcode's toolchain: " + build.stderr[-600:])
+    os.replace(REWRITER_BIN + ".partial", REWRITER_BIN)
     return REWRITER_BIN
 
 
@@ -306,15 +323,84 @@ def patch_compile_arguments(module_record, name):
     return out
 
 
-def compile_patch(state, module, sources, label, work):
+# MARK: ledger
+
+def ledger_path(directory):
+    return os.path.join(directory, "patches.json")
+
+
+def load_ledger(directory):
+    """The patches the running app has loaded: [{name, module, files: {basename: [ids it declared]}}], and
+    the next patch number (never reused while a process may still hold an earlier patch of that name)."""
+    try:
+        with open(ledger_path(directory)) as handle:
+            ledger = json.load(handle)
+    except (OSError, ValueError):
+        ledger = {}
+    ledger.setdefault("next", 1)
+    ledger.setdefault("patches", [])
+    return ledger
+
+
+def save_ledger(directory, ledger):
+    os.makedirs(directory, exist_ok=True)
+    with open(ledger_path(directory) + ".tmp", "w") as handle:
+        json.dump(ledger, handle, indent=1)
+    os.replace(ledger_path(directory) + ".tmp", ledger_path(directory))
+
+
+def clear_ledger(directory):
+    """A fresh process has loaded no patch: forget them, but keep counting."""
+    ledger = load_ledger(directory)
+    shutil.rmtree(os.path.join(directory, "patches"), ignore_errors=True)
+    save_ledger(directory, {"next": ledger["next"], "patches": []})
+
+
+def next_patch_name(directory, ledger, module):
+    name = f"DebugTracePatch_{re.sub(r'[^A-Za-z0-9_]', '_', module)}_{ledger['next']}"
+    ledger["next"] += 1
+    save_ledger(directory, ledger)
+    return name
+
+
+def earlier_for(ledger, module, basename, app_module, this_call):
+    """What a patch of `basename` (in `module`) imports and knows from the patches before it. `this_call`:
+    patch modules compiled earlier in this same call, [(name, module)]."""
+    mine = [p for p in ledger["patches"] if p["module"] == module and basename in p["files"]]
+    private = [p["name"] for p in mine]
+    # The app module sees every package; a package sees only its own patches (it can't import the app).
+    visible = [(p["name"], p["module"]) for p in ledger["patches"]] + list(this_call)
+    testable = [name for name, owner in visible if name not in private and (module == app_module or owner == module)]
+    return {"privateImports": private, "testableImports": testable, "known": bool(mine),
+            "defined": sorted({i for p in mine for i in p["files"][basename]})}
+
+
+def compile_patch(state, module, sources, label, work, module_name=None, emit_module=None, search=(), emit_sil=False):
+    """Compiles a patch dylib. `emit_module`: a directory to write its .swiftmodule to, so later patches can
+    import it; `search`: where earlier patches' modules are; `emit_sil`: SILGen output instead of a dylib (the
+    opaque-type check)."""
     record = state["modules"][module]
-    dylib = os.path.join(work, f"{label}.dylib")
-    command = (["xcrun", "swiftc"] + patch_compile_arguments(record, module)
-               + ["-I", state["products"], "-module-name", f"DebugTracePatch_{label}", "-parse-as-library",
-                  "-emit-library", "-o", dylib]
-               + sources + ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"])
-    started = time.monotonic()
-    result = subprocess.run(command, capture_output=True, text=True, cwd=record.get("cwd") or None)
+    dylib = os.path.join(work, f"{label}.sil" if emit_sil else f"{label}.dylib")
+    args = patch_compile_arguments(record, module)
+    # What importing a patch module needs: internal access (@testable) and a file's private access (@_private).
+    if "-enable-testing" not in args:
+        args.append("-enable-testing")
+    if "-enable-private-imports" not in args:
+        args += ["-Xfrontend", "-enable-private-imports"]
+    command = (["xcrun", "swiftc"] + args + ["-I", state["products"]] + [w for path in search for w in ("-I", path)]
+               + ["-module-name", module_name or f"DebugTracePatch_{label}", "-parse-as-library"]
+               + (["-emit-silgen"] if emit_sil else ["-emit-library"]) + ["-o", dylib]
+               + (["-emit-module", "-emit-module-path", os.path.join(emit_module, f"{module_name}.swiftmodule")]
+                  if emit_module and not emit_sil else [])
+               + sources + ([] if emit_sil else ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]))
+    return command, dylib, record.get("cwd") or None
+
+
+def run_compile(module, compiled):
+    """Waits for a compile started by start_compile and returns (output, ms), or raises with the errors."""
+    process, dylib, started = compiled
+    stdout, stderr = process.communicate()
+    result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
     if result.returncode != 0:
         errors = [l for l in result.stderr.splitlines() if "error:" in l or l.lstrip().startswith(("|", "`"))][:40]
         hint = "fix the error in the source file, then inject again"
@@ -325,11 +411,83 @@ def compile_patch(state, module, sources, label, work):
                     "(something rebuilt it without the patching flags, e.g. an `xcodebuild` pointed at build/DerivedData-inject): "
                     "relaunch with `build-and-sign --run --mcp --inject`")
         raise Failure(f"the patch for {module} did not compile", hint,
-                      compileErrors=errors or result.stderr.splitlines()[-20:], patchSource=sources)
+                      compileErrors=errors or result.stderr.splitlines()[-20:],
+                      patchSource=[a for a in process.args if a.endswith(".swift")])
     return dylib, round((time.monotonic() - started) * 1000)
 
 
-def run_source(module, snippet):
+def start_compile(state, module, sources, label, work, **options):
+    command, dylib, cwd = compile_patch(state, module, sources, label, work, **options)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
+    return process, dylib, time.monotonic()
+
+
+def compile_now(state, module, sources, label, work, **options):
+    return run_compile(module, start_compile(state, module, sources, label, work, **options))
+
+
+def _type_at(text, start):
+    """The SIL type that starts at `start`, up to the first `,` `)` or `>` outside brackets (an arrow `->` is not one)."""
+    depth, i = 0, start
+    while i < len(text):
+        c = text[i]
+        if text.startswith("->", i):
+            i += 2
+            continue
+        if c in "<([":
+            depth += 1
+        elif c in ">)]":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            break
+        i += 1
+    return text[start:i].strip()
+
+
+def opaque_result_types(sil_text, names):
+    """name -> (what the replacement named `name` returns before any type erasure, whether it was erased), from
+    a patch compiled with -emit-silgen. SwiftUI's `some View` is erased to AnyView in a replaceable function
+    (View's @_typeEraser), so the view type is the one handed to `AnyView(erasing:)`; any other opaque result
+    (`some Scene`, `some Shape`) is the type the function's entry block returns into."""
+    found = {}
+    lines = sil_text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
+        # A function's demangled name, on the comment line above it; not a closure inside it.
+        if not line.startswith("// ") or " in " in line:
+            continue
+        matched = [n for n in names if re.search(rf"\b{re.escape(n)}\b", line)]
+        if not matched or i >= len(lines):
+            continue
+        while i < len(lines) and lines[i].startswith("//"):
+            i += 1
+        if i >= len(lines) or not lines[i].startswith("sil ") or "@_opaqueReturnTypeOf" not in lines[i]:
+            continue
+        returned, erased, erasers = None, [], set()
+        while i < len(lines) and not lines[i].startswith("} // end sil function"):
+            body = lines[i]
+            if returned is None and body.startswith("bb0(%0 : $"):
+                returned = _type_at(body, len("bb0(%0 : $")).lstrip("*")   # `$*T`: returned through an address
+            ref = re.match(r"\s*(%\d+) = function_ref ", body)
+            if ref and i > 0 and "(erasing:)" in lines[i - 1]:
+                erasers.add(ref.group(1))
+            applied = re.match(r"\s*%\d+ = apply (%\d+)<", body)
+            if applied and applied.group(1) in erasers:
+                erased.append(_type_at(body, applied.end()))
+            i += 1
+        for name in matched:
+            found[name] = (erased or [returned], bool(erased))
+    return found
+
+
+def run_source(module, snippet, private_files=(), patches=()):
+    """A `run` snippet as a patch source. `private_files`: the app module's source files, each opened with
+    `@_private` so the snippet reaches private members as a patch does; `patches`: [(module, [files])] of the
+    patch modules loaded so far, imported the same way, so what a patch added is in scope."""
     # `import` is only legal at file scope, and a model starts a snippet with one
     # as often as not: hoist the leading import lines out of the function body.
     lines = snippet.splitlines()
@@ -339,10 +497,13 @@ def run_source(module, snippet):
             hoisted.append(lines[0].strip())
         lines.pop(0)
     snippet = "\n".join(lines)
+    imports = [f'@_private(sourceFile: "{name}") import {module}' for name in sorted(set(private_files))] or [f"@testable import {module}"]
+    for name, files in patches:
+        imports += [f'@_private(sourceFile: "{f}") import {name}' for f in sorted(files)] or [f"@testable import {name}"]
     return (
         "import Foundation\n"
         + "".join(f"{line}\n" for line in hoisted)
-        + f"@testable import {module}\n\n"
+        + "".join(f"{line}\n" for line in imports) + "\n"
         '@_cdecl("debugtrace_patch_entry")\n'
         "nonisolated public func debugtrace_patch_entry() -> UnsafeMutablePointer<CChar>? {\n"
         # The String crosses the isolation boundary, not the pointer: Swift 6
@@ -374,9 +535,11 @@ def refusal_hint(problems, named):
     """What to tell an agent whose edit a patch can't carry. A bare "rebuild" made agents give up on live
     patching for any edit that touched a type, when most of those have a patchable shape."""
     hint = ("each entry in `because` says what to do instead. A patch replaces function and computed-property bodies and "
-            "adds methods, nested and top-level types, `static let`s and typed `let` constants; it cannot change a type's "
-            "header (inheritance, generics), add an instance stored property or change an initializer. To change what a "
-            "type is, leave it as it was, write the new one as a new type and patch the code that uses it. "
+            "adds methods, nested and top-level types, `static let`s and typed `let` constants; what an earlier patch added is "
+            "part of the running app, so later patches (of any file) and `run` use, change and remove it like the app's own "
+            "code. A patch cannot change a type's header (inheritance, generics), add an instance stored property, change an "
+            "initializer, or change the type a `some …` result returns. To change what a type is, leave it as it was, write the "
+            "new one as a new type and patch the code that uses it. "
             "Rebuild with `build-and-sign --run --mcp --inject` only if that is not possible")
     files = sorted({p["file"] for p in problems})
     if not named and len(files) > 1:
@@ -425,54 +588,163 @@ def command_patch(options):
 
     work = tempfile.mkdtemp(prefix="debugtrace-inject-")
     tool = rewriter()
-    reports, per_module, problems = {}, {}, []
+    ledger = load_ledger(options.dir)
+    app_module = state.get("appModule")
+    patches_dir = os.path.join(options.dir, "patches")
+    modules_dir = os.path.join(work, "modules")
+    os.makedirs(modules_dir)
+    reports, per_module, problems, checks = {}, {}, [], {}
+    names, record = {}, []
     compiler = None
     started = time.monotonic()
-    for index, path in enumerate(changed):
+    # Packages before the app module: an app patch may use what a package patch in this same call adds.
+    for path in sorted(changed, key=lambda p: (where[p] == app_module, where[p], p)):
         module = where[path]
-        patch_file = os.path.join(work, f"{module}-{index}-{os.path.basename(path)}")
+        if module not in names:
+            names[module] = next_patch_name(options.dir, ledger, module)
+        basename = os.path.basename(path)
+        patch_dir = os.path.join(work, names[module])
+        os.makedirs(patch_dir, exist_ok=True)
+        # Named as the source file: a later patch opens this one's private declarations by that name.
+        patch_file = os.path.join(patch_dir, basename)
+        check_file = os.path.join(work, names[module] + "-check", basename)
+        os.makedirs(os.path.dirname(check_file), exist_ok=True)
         config_file = os.path.join(work, f"{module}.build.json")
         if not os.path.exists(config_file):
             compiler = compiler or compiler_version()
             with open(config_file, "w") as handle:
                 json.dump(build_configuration(state["modules"][module], compiler), handle)
+        this_call = [(names[m], m) for m in per_module if m != module]
+        earlier = earlier_for(ledger, module, basename, app_module, this_call)
+        earlier_file = os.path.join(work, f"{names[module]}-{basename}.earlier.json")
+        with open(earlier_file, "w") as handle:
+            json.dump(earlier, handle)
         run = subprocess.run([tool, "--old", os.path.join(live, path.lstrip("/")), "--new", path, "--module", module,
-                              "--source-file", os.path.basename(path), "--out", patch_file,
-                              "--config", config_file]
+                              "--source-file", basename, "--out", patch_file, "--check-out", check_file,
+                              "--config", config_file, "--earlier", earlier_file, "--patch-name", names[module]]
                              + (["--built", os.path.join(built, path.lstrip("/"))]
                                 if os.path.isfile(os.path.join(built, path.lstrip("/"))) else []),
                              capture_output=True, text=True)
         if run.returncode != 0:
-            raise Failure(f"{os.path.basename(path)} does not parse", "fix the syntax error and inject again",
+            raise Failure(f"{basename} does not parse", "fix the syntax error and inject again",
                           detail=run.stderr[-400:])
         report = json.loads(run.stdout)
         reports[os.path.relpath(path, root) if path.startswith(root) else path] = report
-        problems += [{"file": os.path.basename(path), **p} for p in report["unpatchable"]]
+        problems += [{"file": basename, **p} for p in report["unpatchable"]]
         if report["hasPatch"]:
             per_module.setdefault(module, []).append(patch_file)
+            if report.get("opaqueChecks"):
+                checks.setdefault(module, []).append((patch_file, check_file, basename, report["opaqueChecks"]))
     if problems:
         raise Failure("this change cannot be applied to the running app", refusal_hint(problems, bool(options.file)),
                       rebuildNeeded=True, because=problems, files=reports)
 
     dylibs, timings = [], {"rewriteMs": round((time.monotonic() - started) * 1000), "compileMs": 0}
-    for number, (module, sources) in enumerate(sorted(per_module.items())):
-        dylib, ms = compile_patch(state, module, sources, f"{module}{number}", work)
+    for number, (module, sources) in enumerate(per_module.items()):
+        search = [patches_dir, modules_dir]
+        compiling = start_compile(state, module, sources, names[module], work, module_name=names[module],
+                                  emit_module=modules_dir, search=search)
+        if module in checks:
+            # Is each `some View` replacement's underlying type what it was? Compiled alongside the patch, to IR, twice:
+            # as the patch is, and with the old bodies.
+            check_sources = {patch: check for patch, check, _, _ in checks[module]}
+            now = start_compile(state, module, sources, names[module] + "-now", work, module_name=names[module],
+                                search=search, emit_sil=True)
+            was = start_compile(state, module, [check_sources.get(s, s) for s in sources], names[module] + "-was", work,
+                                module_name=names[module], search=search, emit_sil=True)
+        dylib, ms = run_compile(module, compiling)
         timings["compileMs"] += ms
+        if module in checks:
+            refused = opaque_type_changes(module, now, was, checks[module], reports, options.allow_view_type_change)
+            if refused:
+                raise Failure("this change cannot be applied to the running app", OPAQUE_HINT, rebuildNeeded=True,
+                              because=refused, files=reports)
         dylibs.append({"module": module, "path": dylib, "label": f"{module}: " + ", ".join(
-            sorted({os.path.basename(s).split('-', 2)[2] for s in sources}))})
+            sorted(os.path.basename(s) for s in sources))})
+        record.append({"name": names[module], "module": module, "swiftmodule": os.path.join(modules_dir, f"{names[module]}.swiftmodule"),
+                       "files": {os.path.basename(path): report_for(reports, path, root)["defines"] for path in changed
+                                 if where[path] == module and report_for(reports, path, root)["hasPatch"]}})
     if options.run:
-        app = state.get("appModule")
-        source = os.path.join(work, "DebugTraceRun.swift")
+        source_dir = os.path.join(work, "run")
+        os.makedirs(source_dir)
+        source = os.path.join(source_dir, "DebugTraceRun.swift")
+        app_files = [os.path.basename(f) for f in state["modules"].get(app_module, {}).get("files", [])]
+        loaded = [(p["name"], list(p["files"])) for p in ledger["patches"]] + [(r["name"], list(r["files"])) for r in record]
         with open(source, "w") as handle:
-            handle.write(run_source(app, options.run))
-        dylib, ms = compile_patch(state, app, [source], "Run", work)
+            handle.write(run_source(app_module, options.run, app_files, loaded))
+        name = next_patch_name(options.dir, ledger, "Run")
+        dylib, ms = compile_now(state, app_module, [source], name, work, module_name=name,
+                                search=[patches_dir, modules_dir])
         timings["compileMs"] += ms
-        dylibs.append({"module": app, "path": dylib, "label": "run snippet"})
+        dylibs.append({"module": app_module, "path": dylib, "label": "run snippet"})
     started = time.monotonic()
     sign([d["path"] for d in dylibs], root)
     timings["signMs"] = round((time.monotonic() - started) * 1000)
+    record_file = os.path.join(work, "record.json")
+    with open(record_file, "w") as handle:
+        json.dump(record, handle)
     say(ok=True, dylibs=dylibs, changed=[p for p in changed], files=reports, timings=timings,
-        commit=[p for p in changed])
+        commit=[p for p in changed], record=record_file)
+
+
+def report_for(reports, path, root):
+    return reports[os.path.relpath(path, root) if path.startswith(root) else path]
+
+
+OPAQUE_HINT = (
+    "a patch can't safely change the type a `some …` result returns. SwiftUI erases a replaceable `some View` to a "
+    "debug wrapper, and the views it already made keep the old type: the change draws, then the app crashes the next time "
+    "SwiftUI reattaches that view (switching tabs away and back did it: \"Could not cast value of type "
+    "DebugReplaceableViewStorage<…>\"). Other opaque results (`some Scene`, `some ToolbarContent`, `some Shape`) are worse: "
+    "the app keeps the type it first saw, so the new value is read as the old type. Keep the type: change values (text, "
+    "colors, numbers, conditions inside one view), not structure (no modifier added or removed, the same views in each "
+    "branch, the same views in a toolbar). For a SwiftUI view only: if a `.rebuildsOnPatch()` (or "
+    "`.reopensWindowOnPatch(…)`) sits above every place this view is shown, it is made again after the patch, which is "
+    "safe: call inject again with `allowViewTypeChange: true` (its `@State` under that modifier resets). Otherwise rebuild with "
+    "`build-and-sign --run --mcp --inject`")
+
+
+def opaque_type_changes(module, now, was, checks, reports, allow_view=False):
+    """Refusals for replacements whose opaque result would return another type than the running one."""
+    names = [c["name"] for _, _, _, file_checks in checks for c in file_checks]
+    results = {}
+    for which, compiled in (("now", now), ("was", was)):
+        try:
+            path, _ = run_compile(module, compiled)
+            with open(path, errors="replace") as handle:
+                results[which] = opaque_result_types(handle.read(), names)
+        except Failure:
+            results[which] = None
+    refused = []
+    for _, _, basename, file_checks in checks:
+        report = next((r for relative, r in reports.items() if os.path.basename(relative) == basename), {})
+        for check in file_checks:
+            now_types = (results["now"] or {}).get(check["name"])
+            was_types = (results["was"] or {}).get(check["name"])
+            if now_types is None or was_types is None:
+                # The patch compiled, the check could not (an old body that no longer type-checks): say so.
+                report.setdefault("warnings", []).append(
+                    f"{check['decl']}: could not check whether its `some` result type changed; if this edit adds or removes a "
+                    "modifier or changes which views a branch holds, the app can crash later (a tab switch): undo it and rebuild")
+                continue
+            if now_types[0] == was_types[0]:
+                continue
+            if now_types[1] and was_types[1]:
+                if allow_view:
+                    report.setdefault("warnings", []).append(
+                        f"{check['decl']}: its view type changed (allowed by allowViewTypeChange): it is safe only where a "
+                        "`.rebuildsOnPatch()` or `.reopensWindowOnPatch(…)` above it makes it again after this patch; anywhere "
+                        "else the app crashes when SwiftUI reattaches it")
+                    continue
+                reason = ("its `some View` would hold a different view type (a modifier added or removed, or a branch holding "
+                          "other views): the views SwiftUI already made keep the old one, and the app crashes when it reattaches "
+                          "them (a tab switch). Keep the type, or see the hint for `.rebuildsOnPatch()`")
+            else:
+                reason = ("its `some` result would return a different type, and the running app keeps the type it first saw "
+                          "(this is not a SwiftUI view, so nothing erases it): keep the type, or rebuild")
+            refused.append({"file": basename, "decl": check["decl"], "reason": reason,
+                            "was": was_types[0][0][:300], "now": now_types[0][0][:300]})
+    return refused
 
 
 # MARK: runtime
@@ -485,7 +757,7 @@ def command_runtime(options):
     build made for patching can carry the runtime without the app linking it."""
     state = load_state(options.dir)
     work = tempfile.mkdtemp(prefix="debugtrace-runtime-")
-    dylib, ms = compile_patch(state, state["appModule"], [os.path.realpath(RUNTIME_SOURCE)], "Runtime", work)
+    dylib, ms = compile_now(state, state["appModule"], [os.path.realpath(RUNTIME_SOURCE)], "Runtime", work)
     os.makedirs(os.path.dirname(os.path.abspath(options.out)), exist_ok=True)
     shutil.copyfile(dylib, options.out)
     say(ok=True, path=options.out, compileMs=ms, module=state["appModule"])
@@ -495,18 +767,32 @@ def command_runtime(options):
 
 def command_commit(options):
     live = os.path.join(options.dir, "live")
-    for path in options.file:
+    for path in options.file or []:
         if os.path.isfile(path):
             target = os.path.join(live, path.lstrip("/"))
             os.makedirs(os.path.dirname(target), exist_ok=True)
             shutil.copyfile(path, target)
-    say(ok=True, note=f"{len(options.file)} file(s) are now the running app's source")
+    # The patches the app loaded join the ledger, so later patches and `run` snippets import them.
+    recorded = 0
+    if options.record:
+        with open(options.record) as handle:
+            record = json.load(handle)
+        ledger = load_ledger(options.dir)
+        os.makedirs(os.path.join(options.dir, "patches"), exist_ok=True)
+        for entry in record:
+            if os.path.isfile(entry["swiftmodule"]):
+                shutil.copyfile(entry["swiftmodule"], os.path.join(options.dir, "patches", os.path.basename(entry["swiftmodule"])))
+                ledger["patches"].append({"name": entry["name"], "module": entry["module"], "files": entry["files"]})
+                recorded += 1
+        save_ledger(options.dir, ledger)
+    say(ok=True, note=f"{len(options.file or [])} file(s) are now the running app's source; {recorded} patch module(s) recorded")
 
 
 def command_reset(options):
     live, built = os.path.join(options.dir, "live"), os.path.join(options.dir, "build")
     shutil.rmtree(live, ignore_errors=True)
     shutil.copytree(built, live)
+    clear_ledger(options.dir)
     say(ok=True, note="live sources reset to the build")
 
 
@@ -525,9 +811,11 @@ def main():
     patch.add_argument("--dir", required=True)
     patch.add_argument("--file", action="append")
     patch.add_argument("--run")
+    patch.add_argument("--allow-view-type-change", action="store_true")
     commit = sub.add_parser("commit")
     commit.add_argument("--dir", required=True)
-    commit.add_argument("--file", action="append", required=True)
+    commit.add_argument("--file", action="append")
+    commit.add_argument("--record")
     runtime = sub.add_parser("runtime")
     runtime.add_argument("--dir", required=True)
     runtime.add_argument("--out", required=True)

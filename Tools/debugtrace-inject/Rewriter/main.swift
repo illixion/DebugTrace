@@ -4,11 +4,15 @@
 //   debugtrace-rewrite --old OLD.swift --new NEW.swift --module M --source-file NAME.swift --out PATCH.swift
 //                      [--config BUILD.json] [--built BUILT.swift]
 //
-// With --built (the file as the app was built), methods that an earlier patch
-// added are known: the app has no such symbol to replace, so a change to one,
-// or to a patched function that calls one, re-emits the whole accumulated patch
-// of the file in this dylib (added methods copied again, every function that
-// differs from the build replaced again). Later patches override earlier ones.
+// Earlier patches are part of the running app: each one's module is imported
+// (--earlier, from debugtrace-inject's ledger), so what a patch added is called,
+// replaced and read like the app's own code, never copied. A method or computed
+// property a patch added is replaced like any other (patch modules are built
+// replaceable too); a static a patch added is declared `dynamic`, so a later
+// patch can turn it into a computed property, and keeps one storage. --built
+// (the file as the app was built) says which declarations only patches have.
+// A file whose earlier patches predate that ledger (`known` false) falls back to
+// restating its whole accumulated patch, as before.
 //
 // Prints a JSON report on stdout. Functions and computed properties whose body
 // changed are replaced; new methods and types are copied over as they are;
@@ -33,8 +37,21 @@ struct Report: Encodable {
     var unchanged = 0
     var removed: [String] = []
     var hasPatch = false
-    /// This patch restates everything earlier patches did to the file (see --built).
+    /// This patch restates everything earlier patches did to the file: only for a file whose
+    /// earlier patches can't be imported (made before the ledger existed).
     var cumulative = false
+    /// What this patch declares that later patches will find in its module: `C:` callables,
+    /// `S:` statics (dynamic storage), `L:` lets carried as computed properties, `T:` types.
+    var defines: [String] = []
+    /// Replacements whose result is opaque (`some View`): the caller compiles this patch and --check-out
+    /// (the same patch with the old bodies) and refuses the patch if one's underlying type differs.
+    var opaqueChecks: [OpaqueCheck] = []
+
+    struct OpaqueCheck: Encodable {
+        let decl: String
+        /// The replacement's name in both files.
+        let name: String
+    }
     /// Edits that were accepted but change nothing the app will do, or not what the agent likely meant.
     var warnings: [String] = []
 
@@ -91,6 +108,8 @@ struct Index {
     var parents: [String: String] = [:]
     /// shape id of a stored property -> what a patch can carry in its place, if anything
     var carryable: [String: Carry] = [:]
+    /// shape id of a stored property -> (path, name, static), to match it with a computed property of that name
+    var stored: [String: (path: String, name: String, isStatic: Bool)] = [:]
     /// path -> stored properties and enum cases in declaration order (their order changes layout, which a patch never does)
     var memberOrder: [String: [String]] = [:]
     var opaque: [String: String] = [:]
@@ -102,6 +121,13 @@ struct Carry {
     let label: String
     /// The declaration as the patch's extension should hold it.
     let text: String
+    /// "S": a static, held as `dynamic` storage so a later patch can replace its accessors;
+    /// "L": a `let`, carried as a computed property.
+    let kind: String
+    let name: String
+    /// `: Type` and the value, for a `let` carried as a computed property.
+    var type = ""
+    var value = ""
 }
 
 /// A stored property a patch can supply although the type's layout is fixed: a `static`
@@ -114,14 +140,21 @@ func carry(_ variable: VariableDeclSyntax, path: String) -> Carry? {
           variable.attributes.isEmpty else { return nil }
     let label = (path.isEmpty ? "" : path + ".") + name
     if variable.modifiers.contains(where: { $0.name.text == "static" }) {
-        return Carry(path: path, label: label, text: variable.description)
+        // `dynamic`: implicit dynamic leaves stored properties direct, and a later patch may make this one
+        // computed (its accessors are then replaced, and every patch keeps using this one storage).
+        var declaration = variable
+        if !declaration.modifiers.contains(where: { $0.name.text == "dynamic" }) {
+            declaration.modifiers.append(DeclModifierSyntax(name: .keyword(.dynamic), trailingTrivia: .space))
+        }
+        return Carry(path: path, label: label, text: declaration.description, kind: "S", name: name)
     }
     guard variable.bindingSpecifier.text == "let", let type = binding.typeAnnotation,
           !variable.modifiers.contains(where: { ["lazy", "class", "weak", "unowned"].contains($0.name.text) })
     else { return nil }
+    let typeText = type.description.trimmingCharacters(in: .whitespacesAndNewlines)
+    let valueText = value.description.trimmingCharacters(in: .whitespacesAndNewlines)
     return Carry(path: path, label: label + " (as a computed property)",
-                 text: "var \(name)\(type.description.trimmingCharacters(in: .whitespacesAndNewlines)) "
-                    + "{ \(value.description.trimmingCharacters(in: .whitespacesAndNewlines)) }")
+                 text: "var \(name)\(typeText) { \(valueText) }", kind: "L", name: name, type: typeText, value: valueText)
 }
 
 func selector(for function: FunctionDeclSyntax) -> String? {
@@ -225,6 +258,7 @@ func walk(items: [Syntax], path: String, into index: inout Index) {
                 } else {
                     // Stored (with or without observers): its layout and initial value are fixed at build time.
                     index.shapes[qualified("var \(name)")] = tokens(variable)
+                    index.stored[qualified("var \(name)")] = (path, name, isStatic(variable.modifiers))
                     index.memberOrder[path, default: []].append(name)
                     if let carried = carry(variable, path: path) { index.carryable[qualified("var \(name)")] = carried }
                 }
@@ -287,8 +321,24 @@ func fileTag(_ name: String) -> String {
     return String(hash, radix: 36)
 }
 
+/// Names a replacement function uniquely across patches, since a later patch imports the earlier ones.
+let replacementPrefix = argument("--patch-name").map { "__\($0)_" } ?? "__debugtrace_patch_"
+
+func replacementName(number: Int, tag: String) -> String { "\(replacementPrefix)\(tag)_\(number)" }
+
+/// Whether a callable returns an opaque type (`some View`), whose underlying type the running app may have cached.
+func hasOpaqueResult(_ callable: Callable) -> Bool {
+    let type: TypeSyntax?
+    if let function = callable.node.as(FunctionDeclSyntax.self) {
+        type = function.signature.returnClause?.type
+    } else {
+        type = callable.node.as(VariableDeclSyntax.self)?.bindings.first?.typeAnnotation?.type
+    }
+    return type?.tokens(viewMode: .sourceAccurate).contains { $0.tokenKind == .keyword(.some) } ?? false
+}
+
 func replacementText(for callable: Callable, number: Int, tag: String) -> String? {
-    let name = "__debugtrace_patch_\(tag)_\(number)"
+    let name = replacementName(number: number, tag: tag)
     if let function = callable.node.as(FunctionDeclSyntax.self), let body = function.body {
         let kept = function.modifiers.filter { ["static", "class", "mutating", "nonmutating"].contains($0.name.text) }
             .map { $0.name.text }
@@ -339,21 +389,79 @@ guard let oldSource = try? String(contentsOfFile: oldPath, encoding: .utf8),
     exit(2)
 }
 
+/// What earlier patches of this file left in the running app (--earlier, from debugtrace-inject's ledger).
+struct Earlier: Decodable {
+    /// Ids (see Report.defines) of what earlier patches of this file declared.
+    var defined: [String]?
+    /// Earlier patches of this file are in the ledger, so their modules are imported here.
+    var known: Bool?
+    /// Patch modules holding an earlier patch of this file: imported with this file's private access.
+    var privateImports: [String]?
+    /// Every other patch module this one can see.
+    var testableImports: [String]?
+}
+let earlier: Earlier = argument("--earlier").flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) }
+    .flatMap { try? JSONDecoder().decode(Earlier.self, from: $0) }
+    ?? Earlier(defined: nil, known: nil, privateImports: nil, testableImports: nil)
+let defined = Set(earlier.defined ?? [])
+
 var report = Report()
 let old = index(oldSource)
 let new = index(newSource)
 
-/// A top-level type that is new in this file comes along whole, members and all,
-/// so nothing inside it is a change to existing code.
-/// One nested in a type the app already has comes along too, as an extension member.
+/// What the running app has as built, when known. Something the live file has and the build lacks
+/// was added by an earlier patch, so it exists only in that patch's module.
+let built: Index? = argument("--built").flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }.map(index)
+let earlierAdded = Set(old.callables.keys.filter { built != nil && built!.callables[$0] == nil })
+/// Restating is the fallback for a file whose earlier patches can't be imported: they predate the ledger.
+let cumulative = !earlierAdded.isEmpty && earlier.known != true
+if cumulative { report.cumulative = true }
+
+func label(_ path: String, _ name: String) -> String { (path.isEmpty ? "" : path + ".") + name }
+
+let definedTypes = defined.filter { $0.hasPrefix("T:") }.map { String($0.dropFirst(2)) }
+func under(_ types: some Sequence<String>, _ id: String) -> Bool {
+    types.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + " ") }
+}
+
+/// A type that is new in this file comes along whole, members and all, so nothing inside it is a change to
+/// existing code; one nested in a type the app already has comes along too, as an extension member.
+/// Not one an earlier patch declared: the running app has that one, and a second would be ambiguous.
 let newTypes = Set(new.types.keys.filter { id in
-    guard old.types[id] == nil, !id.contains("#") else { return false }
+    guard old.types[id] == nil, !id.contains("#"), !defined.contains("T:" + id) else { return false }
     let parent = new.parents[id] ?? ""
     return parent.isEmpty ? !id.contains(".") : old.types[parent] != nil
 })
-func belongsToNewType(_ id: String) -> Bool {
-    newTypes.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + " ") }
+func belongsToNewType(_ id: String) -> Bool { under(newTypes, id) }
+/// Types an earlier patch added, then a later one removed, and that are back: refused once, members not looked at.
+let readdedTypes = Set(new.types.keys.filter { old.types[$0] == nil && defined.contains("T:" + $0) })
+for id in readdedTypes.sorted() where !under(readdedTypes.subtracting([id]), id) {
+    report.unpatchable.append(.init(decl: id, reason: "an earlier patch added this type and the running app still has it (a loaded patch "
+        + "can't be unloaded), so it can't be declared again: give the type a new name, or restore it as the earlier patch had it"))
 }
+func skipped(_ id: String) -> Bool { belongsToNewType(id) || under(readdedTypes, id) }
+
+/// How the running app holds a stored property that only patches have: "S" a static an earlier patch added
+/// (dynamic storage), "L" a `let` an earlier patch carried as a computed property, "fixed" one inside a type
+/// a patch added (or from a patch older than the ledger); nil for the build's own.
+func earlierStorage(_ id: String) -> String? {
+    if defined.contains("S:" + id) { return "S" }
+    if defined.contains("L:" + id) { return "L" }
+    if under(definedTypes, id) { return "fixed" }
+    if let built, built.shapes[id] == nil, old.shapes[id] != nil { return "fixed" }
+    return nil
+}
+
+/// The computed property with this stored property's name, path and staticness, if `index` has one.
+func computed(like storedId: String, in source: Index, from shapes: Index) -> Callable? {
+    guard let stored = shapes.stored[storedId] else { return nil }
+    return source.callables.values.first {
+        $0.kind == .computedProperty && $0.path == stored.path && $0.selector == stored.name
+            && $0.key.split(separator: "|", omittingEmptySubsequences: false).dropFirst(3).first.map(String.init) == (stored.isStatic ? "static" : "")
+    }
+}
+
+let patchAdded = " (an earlier patch added it, and what a patch adds is fixed like the build's own: give the new version a new name)"
 
 /// Says what can't be done and what to do instead, because "rebuild" alone sends an agent off to rebuild.
 func reason(forChanged id: String, isNew: Bool) -> String {
@@ -377,21 +485,108 @@ func reason(forChanged id: String, isNew: Bool) -> String {
                  : "a stored property's value or another declaration changed, which is fixed at build time"
 }
 
+var body = ""
+/// --check-out: the same patch with each opaque-result replacement holding its old body.
+var checkBody = ""
+var number = 0
+let tag = fileTag(sourceFile)
+
+/// A replacement of a `let` an earlier patch carried as a computed property, with its new value.
+func emitLetReplacement(_ carry: Carry) {
+    number += 1
+    let text = "@_dynamicReplacement(for: \(carry.name))\nvar \(replacementName(number: number, tag: tag))\(carry.type) { \(carry.value) }"
+    body += wrapped(text, in: carry.path) + "\n\n"
+    checkBody += wrapped(text, in: carry.path) + "\n\n"
+    report.patched.append(label(carry.path, carry.name))
+}
+
+/// Emits `callable` as a replacement; `previous` is the body it replaces, for the opaque-type check.
+func emitReplacement(_ callable: Callable, previous: Callable?, label: String) {
+    number += 1
+    guard let text = replacementText(for: callable, number: number, tag: tag) else { return }
+    body += wrapped(text, in: callable.path) + "\n\n"
+    if let previous, hasOpaqueResult(callable), let was = replacementText(for: previous, number: number, tag: tag) {
+        checkBody += wrapped(was, in: callable.path) + "\n\n"
+        report.opaqueChecks.append(.init(decl: label, name: replacementName(number: number, tag: tag)))
+    } else {
+        checkBody += wrapped(text, in: callable.path) + "\n\n"
+    }
+    report.patched.append(label)
+}
+
+func emitCopy(_ text: String, in path: String) {
+    body += wrapped(text, in: path) + "\n\n"
+    checkBody += wrapped(text, in: path) + "\n\n"
+}
+
 // What a patch can't carry: any non-callable thing that differs.
 var carried: [Carry] = []
-for (id, text) in new.shapes where old.shapes[id] != text && !belongsToNewType(id) {
-    if old.shapes[id] == nil, let carry = new.carryable[id] {
-        carried.append(carry)
+/// Callable key -> stored property an earlier patch holds, which this patch makes computed (its accessors are replaced).
+var storageMadeComputed: [String: String] = [:]
+for (id, text) in new.shapes.sorted(by: { $0.key < $1.key }) where old.shapes[id] != text && !skipped(id) {
+    let storage = cumulative ? nil : earlierStorage(id)
+    let carry = new.carryable[id]
+    if old.shapes[id] == nil {
+        // Back after a later patch removed it: the running app still has the earlier patch's.
+        if !cumulative, let carry, defined.contains("\(carry.kind):\(id)") {
+            if carry.kind == "L" {
+                emitLetReplacement(carry)
+            } else {
+                report.warnings.append("\(carry.label): an earlier patch added it and the running app still has it, storage and current "
+                    + "value included, so it is used as it is, not added again (its initial value here is not applied)")
+            }
+            continue
+        }
+        if let existing = computed(like: id, in: old, from: new) {
+            report.unpatchable.append(.init(decl: id, reason: "\(label(existing.path, existing.selector)) is a computed property in the running "
+                + "app, and a patch can't turn it into a stored one: keep it computed (hold the value in a `static let` of a new `@Observable` "
+                + "class, say), or give the stored property a new name"))
+            continue
+        }
+        if let carry {
+            carried.append(carry)
+            continue
+        }
+        report.unpatchable.append(.init(decl: id, reason: reason(forChanged: id, isNew: true)))
         continue
     }
-    report.unpatchable.append(.init(decl: id, reason: reason(forChanged: id, isNew: old.shapes[id] == nil)))
+    if storage == "S", let carry, carry.kind == "S" {
+        report.warnings.append("\(carry.label): an earlier patch added it, and the running app keeps its storage and current value, so "
+            + "a changed initial value is not applied: assign the value from a patched method or a `run` snippet")
+        continue
+    }
+    if storage == "L", let carry, carry.kind == "L" {
+        emitLetReplacement(carry)
+        continue
+    }
+    report.unpatchable.append(.init(decl: id, reason: reason(forChanged: id, isNew: false) + (storage == nil ? "" : patchAdded)))
 }
-for (id, text) in new.opaque where old.opaque[id] != text && !belongsToNewType(id) {
+for (id, text) in new.opaque where old.opaque[id] != text && !skipped(id) {
     report.unpatchable.append(.init(decl: id, reason: ifConfigProblem.map { "inside an #if whose condition couldn't be evaluated for this build (\($0))" }
         ?? "inside an #if block, and the build configuration wasn't given"))
 }
-for id in old.shapes.keys where new.shapes[id] == nil && !id.hasSuffix(" header") {
-    report.unpatchable.append(.init(decl: id, reason: "a stored property or declaration was removed"))
+for id in old.shapes.keys.sorted() where new.shapes[id] == nil && !id.hasSuffix(" header") {
+    let storage = cumulative ? nil : earlierStorage(id)
+    let name = old.stored[id].map { label($0.path, $0.name) } ?? id
+    if let replacement = computed(like: id, in: new, from: old) {
+        if storage == "S" || storage == "L" {
+            storageMadeComputed[replacement.key] = name
+            continue
+        }
+        report.unpatchable.append(.init(decl: id, reason: storage == nil
+            ? "\(name) is stored in the build, and the app's code reads that storage directly, so a patch can't make it computed: keep it, "
+              + "and add a computed property with a new name for the patched code to use"
+            : "\(name) was added by an earlier patch as part of a type it added, so its storage is fixed: give the computed property a new name"))
+        continue
+    }
+    if storage != nil {
+        // Only patch code could see it; it stays in the earlier patch, unused.
+        report.removed.append(name)
+        continue
+    }
+    report.unpatchable.append(.init(decl: id, reason: old.stored[id] != nil
+        ? "a stored property the build has was removed, and a type's layout is fixed at build time: leave it in the source, unused"
+        : "a declaration the build has was removed, which is fixed at build time: leave it in the source"))
 }
 
 // A reordered type is accepted (a patch compiles against the app's own layout and changes none), but it does nothing.
@@ -402,44 +597,29 @@ for (path, order) in new.memberOrder where old.memberOrder[path] != nil && old.m
 }
 let oldSelectors = Dictionary(grouping: old.callables.values, by: \.path).mapValues { Set($0.map(\.selector)) }
 
-var body = ""
-var number = 0
-var addedPaths = Set<String>()
-
-/// What the running app has as built, when known. A callable that the live file
-/// has and the build lacks was added by an earlier patch, so it exists only in
-/// that patch's dylib and cannot be a @_dynamicReplacement target.
-let built: Index? = argument("--built").flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }.map(index)
-let earlierAdded = Set(old.callables.keys.filter { built != nil && built!.callables[$0] == nil })
-let cumulative = !earlierAdded.isEmpty
-if cumulative { report.cumulative = true }
-
 for key in new.order {
     guard let callable = new.callables[key] else { continue }
-    if belongsToNewType(callable.path) { continue }
+    if skipped(callable.path) { continue }
+    let name = label(callable.path, callable.selector)
     if cumulative, let built = built {
-        // This patch is compiled against the app alone: whatever an earlier patch
-        // added or replaced is restated, so that code calling it still resolves.
-        let label = (callable.path.isEmpty ? "" : callable.path + ".") + callable.selector
+        // Earlier patches of this file predate the ledger, so their modules can't be imported: whatever
+        // they added or replaced is restated, so that code calling it still resolves.
         if let original = built.callables[key] {
             if original.bodyTokens == callable.bodyTokens {
                 report.unchanged += 1
                 continue
             }
-            number += 1
-            guard let text = replacementText(for: callable, number: number, tag: fileTag(sourceFile)) else { continue }
-            body += wrapped(text, in: callable.path) + "\n\n"
-            report.patched.append(label)
+            emitReplacement(callable, previous: nil, label: name)
         } else if built.types[callable.path] != nil || callable.path.isEmpty {
-            body += wrapped(callable.node.description, in: callable.path) + "\n\n"
-            report.added.append(label)
-            addedPaths.insert(callable.path)
+            emitCopy(callable.node.description, in: callable.path)
+            report.added.append(name)
+            report.defines.append("C:" + key)
         }
         continue
     }
     if let before = old.callables[key] {
         if before.decorations != callable.decorations {
-            report.warnings.append("\(callable.path.isEmpty ? "" : callable.path + ".")\(callable.selector): its attributes or modifiers changed "
+            report.warnings.append("\(name): its attributes or modifiers changed "
                 + "(\(before.decorations.trimmingCharacters(in: .whitespaces)) -> \(callable.decorations.trimmingCharacters(in: .whitespaces))); "
                 + "a patch replaces the body only and keeps how the function is declared (isolation, final, override)"
                 + (before.bodyTokens == callable.bodyTokens ? ", so this change does nothing" : ""))
@@ -448,52 +628,61 @@ for key in new.order {
             report.unchanged += 1
             continue
         }
-        number += 1
-        guard let text = replacementText(for: callable, number: number, tag: fileTag(sourceFile)) else { continue }
-        body += wrapped(text, in: callable.path) + "\n\n"
-        report.patched.append((callable.path.isEmpty ? "" : callable.path + ".") + callable.selector)
+        emitReplacement(callable, previous: before, label: name)
+    } else if defined.contains("C:" + key) {
+        // An earlier patch added it and a later one removed it: the running app still has it, so it is replaced.
+        emitReplacement(callable, previous: nil, label: name)
+    } else if let stored = storageMadeComputed[key] {
+        // Storage an earlier patch added (dynamic) now computed: its accessors are replaced, the storage stays unused.
+        emitReplacement(callable, previous: nil, label: stored + " (now computed)")
     } else {
         // New to this file: a new method, or an old one whose signature changed.
         // Copied as it is; only patched code can call it.
-        let label = (callable.path.isEmpty ? "" : callable.path + ".") + callable.selector
         if callable.path.isEmpty == false, old.types.keys.contains(where: { $0 == callable.path }) == false,
            new.types[callable.path] == nil {
-            report.unpatchable.append(.init(decl: label, reason: "its type is not declared in this file"))
+            report.unpatchable.append(.init(decl: name, reason: "its type is not declared in this file"))
             continue
         }
-        body += wrapped(callable.node.description, in: callable.path) + "\n\n"
-        report.added.append(label)
-        addedPaths.insert(callable.path)
+        emitCopy(callable.node.description, in: callable.path)
+        report.added.append(name)
+        report.defines.append("C:" + key)
         if oldSelectors[callable.path]?.contains(callable.selector) == true {
-            report.warnings.append("\(label): the signature (or generics, `static`, `mutating`) changed, so this is added as a new function and "
+            report.warnings.append("\(name): the signature (or generics, `static`, `mutating`) changed, so this is added as a new function and "
                 + "every caller in the app, which a patch does not touch, still calls the old one. Patch the callers to call the new one, "
                 + "or keep the signature and change only the body")
         }
     }
 }
 for key in old.order where new.callables[key] == nil {
-    report.removed.append((old.callables[key]!.path.isEmpty ? "" : old.callables[key]!.path + ".") + old.callables[key]!.selector)
+    report.removed.append(label(old.callables[key]!.path, old.callables[key]!.selector))
 }
 // A type that is new in the file comes along whole: at top level as it is, nested as a member of its parent.
 for id in newTypes.sorted() {
     guard let node = new.types[id] else { continue }
-    body += wrapped(node.description, in: new.parents[id] ?? "") + "\n\n"
+    emitCopy(node.description, in: new.parents[id] ?? "")
     report.added.append(id)
+    report.defines.append("T:" + id)
 }
 for item in carried.sorted(by: { $0.label < $1.label }) {
-    body += wrapped(item.text, in: item.path) + "\n\n"
+    emitCopy(item.text, in: item.path)
     report.added.append(item.label)
+    report.defines.append("\(item.kind):" + label(item.path, "var " + item.name))
 }
 
 let importLines = parsed(newSource).statements.compactMap { $0.item.as(ImportDeclSyntax.self) }
     .map { $0.description.trimmingCharacters(in: .whitespacesAndNewlines) }
     .filter { !$0.hasSuffix(" \(module)") }
-var output = "// Generated by debugtrace-rewrite from \(sourceFile). Not source.\n"
-output += "@_private(sourceFile: \"\(sourceFile)\") import \(module)\n"
-output += Array(Set(importLines)).sorted().joined(separator: "\n") + "\n\n"
-output += body
+var header = "// Generated by debugtrace-rewrite from \(sourceFile). Not source.\n"
+header += "@_private(sourceFile: \"\(sourceFile)\") import \(module)\n"
+// Earlier patches are part of the running app: what they added is reached through their modules.
+for name in earlier.privateImports ?? [] { header += "@_private(sourceFile: \"\(sourceFile)\") import \(name)\n" }
+for name in earlier.testableImports ?? [] { header += "@testable import \(name)\n" }
+header += Array(Set(importLines)).sorted().joined(separator: "\n") + "\n\n"
 report.hasPatch = !report.patched.isEmpty || !report.added.isEmpty
-try? output.write(toFile: outPath, atomically: true, encoding: .utf8)
+try? (header + body).write(toFile: outPath, atomically: true, encoding: .utf8)
+if let checkPath = argument("--check-out"), !report.opaqueChecks.isEmpty {
+    try? (header + checkBody).write(toFile: checkPath, atomically: true, encoding: .utf8)
+}
 
 let encoder = JSONEncoder()
 encoder.outputFormatting = [.sortedKeys]

@@ -270,6 +270,61 @@ func greeting() -> String { "hello v1" }
 """
 
 
+class OpaqueResultTypeTests(unittest.TestCase):
+    SIL = """// Panel.__P_1_ab_1.getter
+// Isolation: global_actor. type: MainActor
+sil [dynamic_replacement_for "x"] [ossa] @$sx : $@convention(method) (Panel) -> @out @_opaqueReturnTypeOf("$sy", 0) __ {
+bb0(%0 : $*AnyView, %1 : $Panel):
+  // function_ref AnyView.init<A>(erasing:)
+  %75 = function_ref @$s7SwiftUI7AnyViewV7erasing : $@convention(method) <τ_0_0 where τ_0_0 : View> (@in τ_0_0, @thin AnyView.Type) -> @owned AnyView
+  %76 = apply %75<TupleView<(Text, ModifiedContent<Text, _PaddingLayout>)>>(%73, %49) : $@convention(method) <τ_0_0> () -> ()
+} // end sil function '$sx'
+
+// closure #1 in Panel.__P_1_ab_1.getter
+sil [ossa] @$sz : $@convention(thin) () -> @out @_opaqueReturnTypeOf("$sq", 0) __ {
+bb0(%0 : $*Text):
+} // end sil function '$sz'
+
+// Shp.__P_1_ab_2.getter
+sil [ossa] @$sw : $@convention(method) (Shp) -> @out @_opaqueReturnTypeOf("$sv", 0) __ {
+bb0(%0 : $*Optional<(Int) -> Rectangle>, %1 : $Shp):
+} // end sil function '$sw'
+"""
+
+    def test_the_erased_view_type_and_a_plain_opaque_type_are_read(self):
+        found = inject.opaque_result_types(self.SIL, ["__P_1_ab_1", "__P_1_ab_2"])
+        self.assertEqual(found["__P_1_ab_1"], (["TupleView<(Text, ModifiedContent<Text, _PaddingLayout>)>"], True))
+        self.assertEqual(found["__P_1_ab_2"], (["Optional<(Int) -> Rectangle>"], False))
+
+
+class LedgerTests(unittest.TestCase):
+    def test_a_file_imports_its_own_earlier_patches_privately_and_the_rest_testably(self):
+        ledger = {"next": 4, "patches": [
+            {"name": "P_App_1", "module": "App", "files": {"ContentView.swift": ["C:x"]}},
+            {"name": "P_App_2", "module": "App", "files": {"VisionWindows.swift": []}},
+            {"name": "P_Kit_3", "module": "Kit", "files": {"Kit.swift": ["T:K"]}}]}
+        mine = inject.earlier_for(ledger, "App", "ContentView.swift", "App", [("P_Kit_5", "Kit")])
+        self.assertEqual(mine["privateImports"], ["P_App_1"])
+        self.assertEqual(mine["testableImports"], ["P_App_2", "P_Kit_3", "P_Kit_5"])
+        self.assertEqual((mine["known"], mine["defined"]), (True, ["C:x"]))
+        # A package can't import the app, nor its patches.
+        kit = inject.earlier_for(ledger, "Kit", "Other.swift", "App", [])
+        self.assertEqual((kit["privateImports"], kit["testableImports"], kit["known"]), ([], ["P_Kit_3"], False))
+
+    def test_patch_names_are_never_reused_and_a_relaunch_forgets_the_patches(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        ledger = inject.load_ledger(directory)
+        first = inject.next_patch_name(directory, ledger, "My-App")
+        ledger["patches"].append({"name": first, "module": "My-App", "files": {}})
+        inject.save_ledger(directory, ledger)
+        inject.clear_ledger(directory)
+        ledger = inject.load_ledger(directory)
+        self.assertEqual(ledger["patches"], [])
+        self.assertEqual(first, "DebugTracePatch_My_App_1")
+        self.assertEqual(inject.next_patch_name(directory, ledger, "My-App"), "DebugTracePatch_My_App_2")
+
+
 class RefusalHintTests(unittest.TestCase):
     def test_an_unnamed_call_blames_other_files_and_points_at_files(self):
         problems = [{"file": "RAVESubtitles.swift", "decl": "X", "reason": "r"}, {"file": "MouseHitTarget.swift", "decl": "Y", "reason": "r"}]
@@ -292,7 +347,7 @@ class RewriterTests(unittest.TestCase):
     def setUpClass(cls):
         cls.tool = inject.rewriter()
 
-    def run_rewriter(self, new, old=None, built=None):
+    def run_rewriter(self, new, old=None, built=None, earlier=None):
         import subprocess
         directory = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, directory, True)
@@ -306,6 +361,10 @@ class RewriterTests(unittest.TestCase):
             with open(paths["built.swift"], "w") as handle:
                 handle.write(built)
             extra = ["--built", paths["built.swift"]]
+        if earlier is not None:
+            with open(os.path.join(directory, "earlier.json"), "w") as handle:
+                json.dump(earlier, handle)
+            extra += ["--earlier", os.path.join(directory, "earlier.json"), "--patch-name", "DebugTracePatch_App_9"]
         done = subprocess.run([self.tool, "--old", paths["old.swift"], "--new", paths["new.swift"], "--module", "App",
                                "--source-file", "Model.swift", "--out", paths["out.swift"]] + extra,
                               capture_output=True, text=True)
@@ -395,7 +454,9 @@ class RewriterTests(unittest.TestCase):
         self.assertEqual(report["unpatchable"], [])
         self.assertEqual(sorted(report["added"]), ["Thing.edge", "Thing.inset (as a computed property)",
                                                     "Thing.tint (as a computed property)"])
-        self.assertIn("static let edge = 48.0", patch)
+        # `dynamic`, so a later patch can make it computed and every patch shares this one storage.
+        self.assertIn("static dynamic let edge = 48.0", patch)
+        self.assertIn("S:Thing.var edge", report["defines"])
         self.assertIn("var inset: Double { edge * 2 }", patch)
         self.assertIn("var tint: Int { 7 }", patch)
         # A let without a type can't become a computed property, and a var can't be a constant.
@@ -428,6 +489,93 @@ class RewriterTests(unittest.TestCase):
     def test_a_new_or_removed_enum_case_is_refused_with_advice(self):
         report, _ = self.run_rewriter("enum E { case x\n case y\n case z }", old="enum E { case x\n case y }")
         self.assertIn("cases are fixed", report["unpatchable"][0]["reason"])
+
+    # What earlier patches added is imported, not copied (Madeira, 2026-10-24). Patch A of OLD gave it these:
+    PATCHED = OLD.replace("func value() -> Int { base }",
+                          "private static var suppressed = false\n    func value() -> Int { fresh(1) }\n"
+                          "    func fresh(_ x: Int) -> Int { Self.suppressed ? 0 : x }")
+
+    @property
+    def KNOWN(self):
+        """The ledger entry patch A leaves: what it declared, as the rewriter reported it."""
+        report, _ = self.run_rewriter(self.PATCHED, old=OLD, built=OLD, earlier={})
+        self.assertEqual(sorted(report["added"]), ["Thing.fresh(_:)", "Thing.suppressed"])
+        return {"known": True, "privateImports": ["DebugTracePatch_App_1"], "testableImports": ["DebugTracePatch_App_2"],
+                "defined": report["defines"]}
+
+    def test_a_later_patch_imports_what_earlier_patches_added_and_restates_nothing(self):
+        later = self.PATCHED.replace("Self.suppressed ? 0 : x }", "Self.suppressed ? -1 : x }")
+        report, patch = self.run_rewriter(later, old=self.PATCHED, built=OLD, earlier=self.KNOWN)
+        self.assertFalse(report["cumulative"])
+        self.assertEqual(report["unpatchable"], [])
+        self.assertIn('@_private(sourceFile: "Model.swift") import DebugTracePatch_App_1', patch)
+        self.assertIn("@testable import DebugTracePatch_App_2", patch)
+        # The method patch A added is replaced in place; value() and the static are left to patch A.
+        self.assertEqual(report["patched"], ["Thing.fresh(_:)"])
+        self.assertIn("@_dynamicReplacement(for: fresh(_:))", patch)
+        self.assertNotIn("static var suppressed", patch)
+        self.assertNotIn("value()", patch)
+        self.assertIn("__DebugTracePatch_App_9_", patch)
+
+    def test_a_static_an_earlier_patch_added_can_become_computed_change_value_or_go(self):
+        computed = self.PATCHED.replace("private static var suppressed = false", "private static var suppressed: Bool { true }")
+        report, patch = self.run_rewriter(computed, old=self.PATCHED, built=OLD, earlier=self.KNOWN)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertEqual(report["patched"], ["Thing.suppressed (now computed)"])
+        self.assertIn("@_dynamicReplacement(for: suppressed)", patch)
+        report, _ = self.run_rewriter(self.PATCHED.replace("= false", "= true"), old=self.PATCHED, built=OLD, earlier=self.KNOWN)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertTrue([w for w in report["warnings"] if "not applied" in w])
+        gone = self.PATCHED.replace("private static var suppressed = false\n", "").replace("Self.suppressed ? 0 : x", "x")
+        report, _ = self.run_rewriter(gone, old=self.PATCHED, built=OLD, earlier=self.KNOWN)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertIn("Thing.suppressed", report["removed"])
+
+    def test_the_builds_own_storage_still_cannot_become_computed_or_go(self):
+        report, _ = self.run_rewriter(OLD.replace("var base = 1", "var base: Int { 1 }"), built=OLD, earlier={"known": True})
+        self.assertIn("stored in the build", report["unpatchable"][0]["reason"])
+        report, _ = self.run_rewriter(OLD.replace("    var base = 1\n", "").replace("{ base }", "{ 1 }"), built=OLD, earlier={"known": True})
+        self.assertIn("leave it in the source", report["unpatchable"][0]["reason"])
+
+    def test_a_method_an_earlier_patch_added_and_a_later_one_removed_is_replaced_when_it_returns(self):
+        removed = self.PATCHED.replace("    func fresh(_ x: Int) -> Int { Self.suppressed ? 0 : x }", "").replace("fresh(1)", "1")
+        back = removed.replace("func value() -> Int { 1 }", "func value() -> Int { fresh(2) }\n    func fresh(_ x: Int) -> Int { x }")
+        report, patch = self.run_rewriter(back, old=removed, built=OLD, earlier=self.KNOWN)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertIn("Thing.fresh(_:)", report["patched"])
+        self.assertNotIn("Thing.fresh(_:)", report["added"])
+        self.assertIn("@_dynamicReplacement(for: fresh(_:))", patch)
+
+    def test_a_type_an_earlier_patch_added_is_patched_in_place_and_cannot_be_declared_twice(self):
+        with_type = OLD + "struct Strip {\n    var keys = [1]\n    func text() -> String { \"\\(keys)\" }\n}\n"
+        earlier = {"known": True, "defined": ["T:Strip"]}
+        report, patch = self.run_rewriter(with_type.replace('"\\(keys)"', '"\\(keys.count)"'), old=with_type, built=OLD, earlier=earlier)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertEqual(report["patched"], ["Strip.text()"])
+        self.assertNotIn("struct Strip", patch)
+        report, _ = self.run_rewriter(with_type.replace("[1]", "[1, 2]"), old=with_type, built=OLD, earlier=earlier)
+        self.assertIn("earlier patch added it", report["unpatchable"][0]["reason"])
+        # Removed by one patch and back in the next: the running app still has it.
+        report, _ = self.run_rewriter(with_type, old=OLD, built=OLD, earlier=earlier)
+        self.assertEqual([p["decl"] for p in report["unpatchable"]], ["Strip"])
+
+    def test_an_opaque_result_replacement_is_checked_against_its_old_body(self):
+        import subprocess
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        old = "protocol P {}\nstruct A: P {}\nstruct B: P {}\nstruct S {\n    var shape: some P { A() }\n}\n"
+        for name, text in (("old.swift", old), ("new.swift", old.replace("{ A() }", "{ B() }"))):
+            with open(os.path.join(directory, name), "w") as handle:
+                handle.write(text)
+        done = subprocess.run([self.tool, "--old", os.path.join(directory, "old.swift"), "--new", os.path.join(directory, "new.swift"),
+                               "--module", "App", "--source-file", "S.swift", "--out", os.path.join(directory, "out.swift"),
+                               "--check-out", os.path.join(directory, "check.swift")], capture_output=True, text=True)
+        report = json.loads(done.stdout)
+        [check] = report["opaqueChecks"]
+        self.assertEqual(check["decl"], "S.shape")
+        with open(os.path.join(directory, "check.swift")) as handle:
+            checked = handle.read()
+        self.assertIn(f"var {check['name']}: some P {{ A() }}", checked)
 
     def test_an_added_member_does_not_renumber_the_initializers(self):
         report, _ = self.run_rewriter(OLD.replace("var base = 1", "var base = 1\n    var extra = 3"))
