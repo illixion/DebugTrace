@@ -39,6 +39,9 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
     @ObservationIgnored private var dismissWindow: DismissWindowAction?
     @ObservationIgnored var windowVisible = false
     @ObservationIgnored private var closeTask: Task<Void, Never>?
+    /// We asked the window to close and it hasn't gone yet. Its disappearance
+    /// is then ours, not the person refusing the prompt.
+    @ObservationIgnored private var dismissing = false
 
     enum Answer {
         case access(DebugApprovalDecision)
@@ -70,6 +73,17 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
         guard let openWindow else { return nil }
         closeTask?.cancel()
         self.prompt = prompt
+        if dismissing {
+            // A prompt that arrives after the grace period but before the closing
+            // window is gone would otherwise sit in a window that disappears under
+            // it (seen on the Vision Pro: an Allow, then the next patch's prompt
+            // vanished and was refused). Let it go, then open a fresh one.
+            let deadline = ContinuousClock.now + .seconds(3)
+            while windowVisible, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            dismissing = false
+        }
         if !windowVisible {
             openWindow(id: Self.windowID)
             let deadline = ContinuousClock.now + .seconds(3)
@@ -90,6 +104,7 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
         closeTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard let self, !Task.isCancelled, self.prompt == nil else { return }
+            self.dismissing = true
             self.dismissWindow?(id: Self.windowID)
         }
         return answer
@@ -103,6 +118,9 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
 
     /// The window was closed with a prompt still up: that's a no.
     func closedUnanswered() {
+        // The window we closed ourselves after an answer: a prompt that raced
+        // it is shown again in a new window by `show`.
+        guard !dismissing else { return }
         switch prompt {
         case .access?: respond(.access(.deny))
         case .silence?: respond(.silence(false))
