@@ -102,6 +102,25 @@ class SymbolicateTests(unittest.TestCase):
         self.slot("new", APP, "new", mtime=2000)
         self.assertEqual(sym.archive(self.dsyms)[APP]["build"], "new")
 
+    def test_immutable_build_archive_and_legacy_slots_are_both_read(self):
+        self.slot("x@device.previous", SYSTEM, "legacy")
+        self.slot("x@build-id", APP, "old-build")
+        path = os.path.join(self.dsyms, "x@build-id", "uuids.json")
+        with open(path) as handle:
+            record = json.load(handle)
+        record.update(format="apparition-symbols/1", buildId="build-id", keyId="key-id")
+        with open(path, "w") as handle:
+            json.dump(record, handle)
+        known = sym.archive(self.dsyms)
+        self.assertEqual(known[APP]["buildId"], "build-id")
+        self.assertEqual(known[SYSTEM]["build"], "legacy")
+
+    def test_missing_symbols_do_not_override_an_older_available_copy(self):
+        self.slot("old", APP, "available", mtime=1000)
+        self.slot("new", APP, "missing", mtime=2000)
+        os.unlink(os.path.join(self.dsyms, "new", "App.dwarf"))
+        self.assertEqual(sym.archive(self.dsyms)[APP]["build"], "available")
+
     def test_trace_folder_is_found_by_path_and_id(self):
         folder = os.path.join(self.tmp.name, "trace", "files", "crashes")
         os.makedirs(folder)

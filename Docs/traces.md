@@ -59,15 +59,16 @@ Turn it off with `collectsDiagnostics: false`.
 - **Symbolicating:** `Tools/debugtrace-symbolicate <trace id>` prints the blamed thread (`--all`
   for every thread) with app frames resolved to function and line; Apple's frames stay
   `name +offset`. It reads the appstore's `data/traces/<id>/files/crashes/` and the dSYM archive.
-  `build-and-sign` keeps the dSYMs of what each device is running, in
-  `~/.local/state/debugtrace/dsyms/<bundleId>@<device>/` (`uuids.json` maps binary UUIDs to files):
-  one slot per app and device, replaced by the next successful install to that device (the one
-  it replaces stays once, as `<slot>.previous`: a crash is reported on the next launch, which may
-  be of the updated build), so a
-  device left on an old build can still be symbolicated after other devices and the build folder
-  moved on. The slot is an APFS clone (no copy time; it costs disk only once the build folder's
-  copy is overwritten, about 10 MB for xrTimer, 50–200 MB for the big apps). `--distribution`
-  builds, `--no-deploy` and `--sign-only` keep nothing. By hand: match a frame's `binaryUUID` to
+  `build-and-sign` keeps immutable symbol sets in
+  `~/.local/state/debugtrace/dsyms/<bundleId>@<buildId>/`. The build ID is the public per-build
+  credential ID, also recorded by the build service and trace receiver; it is distinct from
+  the Git SHA in `CFBundleVersion`. Each `uuids.json` maps binary UUIDs to archived DWARF
+  files. A later build never removes an earlier build's symbols, including reports delayed
+  across several updates. Legacy `<bundleId>@<device>` and `.previous` slots are still read.
+  Symbol copies use APFS cloning when possible. Development `--no-deploy` builds are archived
+  too, so source-feed and remote-test artifacts have symbols before installation. Distribution
+  and sign-only builds are excluded. Archives currently have no automatic pruning; retention
+  must account for reports and published builds before any future cleanup. By hand: match a frame's `binaryUUID` to
   `dwarfdump --uuid`, then `atos -arch arm64 -o <DWARF file> -l 0x100000000 0x100000000+<offsetIntoBinaryTextSegment>`
   (an executable's text segment starts at 0x100000000).
   Checked on xrTimer 2026-10-09: with the build folder's dSYM already replaced by a newer build,

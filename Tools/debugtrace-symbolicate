@@ -5,7 +5,7 @@
 
 A trace id is looked up in the appstore's data/traces (APPSTORE_DATA overrides). dSYMs
 come from ~/.local/state/debugtrace/dsyms (DEBUGTRACE_DSYM_DIR, or --dsyms): build-and-sign
-keeps one set per app and device (the build installed last and the one before it). Frames of
+keeps immutable sets per build, indexed by binary UUID (legacy app/device slots are also read). Frames of
 binaries it has no dSYM for (Apple's, or an older build) are printed as `name +offset`, or with
 the symbol the device already put in an .ips.
 
@@ -115,7 +115,10 @@ def archive(dsyms_dir):
         except (OSError, ValueError):
             continue
         for uuid, info in slot.get("uuids", {}).items():
-            found[uuid] = {**info, "dwarf": os.path.join(os.path.dirname(path), info["dwarf"]),
+            dwarf = os.path.realpath(os.path.join(os.path.dirname(path), info["dwarf"]))
+            if not os.path.isfile(dwarf):
+                continue
+            found[uuid] = {**info, "dwarf": dwarf, "buildId": slot.get("buildId") or slot.get("keyId"),
                            "bundleId": slot.get("bundleId"), "device": slot.get("device"), "build": slot.get("build")}
     return found
 
