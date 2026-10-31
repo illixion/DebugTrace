@@ -1,3 +1,4 @@
+import DebugLog
 import Foundation
 import os
 
@@ -75,13 +76,21 @@ public enum DebugTrace {
     }
 
     public static var configuration: DebugTraceConfiguration {
+        DebugLogMirror.install()
+        return configurationSnapshot
+    }
+
+    /// `configuration` without installing the log mirror, for the mirror itself.
+    static var configurationSnapshot: DebugTraceConfiguration {
         state.withLock { $0.configuration }
     }
 
     public static func configure(_ configuration: DebugTraceConfiguration) {
         state.withLock { $0.configuration = configuration }
+        DebugLogHub.shared.privacyMode = configuration.privacy
         DebugLogBuffer.shared.mode = configuration.privacy
         DebugLogBuffer.shared.capturesDebug = configuration.capturesDebug ?? (configuration.privacy == .development)
+        DebugLogMirror.install()
         if configuration.collectsDiagnostics {
             DebugCrashReports.shared.start {
                 Task { @MainActor in await DebugTrace.uploadPendingDiagnostics() }

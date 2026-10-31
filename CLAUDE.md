@@ -13,7 +13,8 @@ up in all three. That is the whole design.
 
 | Product | Sources | What |
 |---|---|---|
-| `DebugTrace` | `Sources/DebugTrace` | `DebugLogger` + log buffer (`DebugLogger.swift`), `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder and zip, log reader, breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links nothing. |
+| `DebugLog` | `Sources/DebugLog` | the logging facility: `DebugLogger`, `DebugLogMessage`, `DebugLogHub` + `DebugLogSink`, the system sink and the ring `DebugLogBuffer`. No dependencies, builds on Linux. Logging-only packages link just this. |
+| `DebugTrace` | `Sources/DebugTrace` | re-exports `DebugLog`; `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder and zip, log reader, breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links only `DebugLog`. |
 | `DebugTraceUI` | `Sources/DebugTraceUI` | `DebugTraceView`/`DebugTraceButton`, `DebugApprovalWindow`, `DebugPatchRefresh` (`@PatchRefresh` and friends) |
 | `DebugTraceServer` | `Sources/DebugTraceServer` | HTTP + MCP listener, approval, `_profile` (`DebugProfiler` over the C walker `DebugTraceSampler`), `_screenshot`/`_screen` (`DebugScreenCapture`), patch-runtime loader |
 | `DebugTraceInject` | `Sources/DebugTraceInject` | `_inject` / `_patches`: loads a signed patch dylib. Embedded by `build-and-sign --inject`, never linked by apps. |
@@ -21,7 +22,7 @@ up in all three. That is the whole design.
 | `debugtrace-symbolicate` | `Tools/debugtrace-symbolicate` | resolves MetricKit and .ips reports against immutable per-build dSYMs; also reads legacy app/device slots |
 | `debugtrace-inject` | `Tools/debugtrace-inject` | patch pipeline: the Python driver `debugtrace-inject` and the SwiftSyntax `Rewriter/` |
 
-Tests: `Tests/DebugTraceTests`, `…ServerTests`, `…InjectTests` (Swift) and `Tests/DebugTraceMCPTests`
+Tests: `Tests/DebugLogTests` (also run on Linux), `Tests/DebugTraceTests`, `…ServerTests`, `…InjectTests` (Swift) and `Tests/DebugTraceMCPTests`
 (Python, covers the tools). Wire formats other repos depend on: [Docs/traces.md](Docs/traces.md).
 
 ## Docs map
@@ -30,7 +31,7 @@ Tests: `Tests/DebugTraceTests`, `…ServerTests`, `…InjectTests` (Swift) and `
 |---|---|
 | Adding it to an app, step by step | [integration.md](Docs/integration.md) |
 | Briefing an agent to integrate an app | [delegating-an-integration.md](Docs/delegating-an-integration.md) |
-| `DebugLogger`, privacy levels, release mode | [logging-and-privacy.md](Docs/logging-and-privacy.md) |
+| `DebugLog` (the facility: emitters, sinks, which product to link), `DebugLogger`, privacy levels, release mode | [logging-and-privacy.md](Docs/logging-and-privacy.md) |
 | Endpoint design rules, the envelope, MCP | [endpoints.md](Docs/endpoints.md) |
 | When the server runs, tokens, approval, Bonjour, confidential profile | [server-and-security.md](Docs/server-and-security.md) |
 | `_screenshot`, `_screen` and the other ways to inspect a broken app | [inspecting-a-running-app.md](Docs/inspecting-a-running-app.md) |
@@ -46,7 +47,7 @@ Each is explained in the page named; this is the checklist.
   ([endpoints.md](Docs/endpoints.md)). The same goes for `debugtrace-mcp`: it forgives a model's
   guesses (`args`/`params`/`input` for `arguments`, `name` for `endpoint`, `bundleId` for `app`, `app@device`),
   says which it accepted, and rejects others with a did-you-mean. A new tool must keep that.
-- **Logging goes through `DebugLogger`** with deliberate privacy labels; exports are redacted
+- **Logging goes through `DebugLogger`** with deliberate privacy labels; exports are redacted. **`DebugLog` stays dependency-free** (Foundation and os, Linux-clean); anything that needs the redactor, `JSONValue` or breadcrumbs is a sink in `DebugTrace`, never in `DebugLog`
   ([logging-and-privacy.md](Docs/logging-and-privacy.md)).
 - **`DebugTrace.mark`/`begin`/`end` stay synchronous and lock-guarded**; `DebugSurface` and the server stay `@MainActor` ([design.md](Docs/design.md)).
 - **Keep the `listening on port N` wording and the markers `DEBUGTRACE_STDERR`, `DEBUGTRACE_SERVER`**: `build-and-sign` greps for them ([server-and-security.md](Docs/server-and-security.md)).
@@ -63,6 +64,8 @@ Each is explained in the page named; this is the checklist.
 
 ```bash
 swift test                                   # macOS host; ~8 s (OSLogStore reads are slow on macOS)
+# DebugLog on Linux (the manifest drops everything else there); copy the package under ~, Colima doesn't share /private/tmp:
+#   docker run --rm -v $HOME/dt:/src -w /src swift:6.2.4-noble swift test
 swift test --filter DebugTraceServerTests    # one suite
 
 # Device SDKs. -sdk is required: without it xcodebuild prints BUILD SUCCEEDED and compiles nothing

@@ -1,3 +1,4 @@
+import DebugLog
 import Foundation
 
 /// Identity and health of the running app, the device and the process —

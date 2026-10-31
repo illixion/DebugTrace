@@ -7,7 +7,7 @@ working in another repo can read just the page it needs.
 |---|---|
 | Add DebugTrace to an app | [integration.md](integration.md) |
 | Hand the integration of an app to an agent | [delegating-an-integration.md](delegating-an-integration.md) |
-| Log through `DebugLogger`, decide what is private | [logging-and-privacy.md](logging-and-privacy.md) |
+| Log through `DebugLogger`, decide what is private, add an emitter or a sink, pick `DebugLog` or `DebugTrace` | [logging-and-privacy.md](logging-and-privacy.md) |
 | Register endpoints, understand the API an LLM sees | [endpoints.md](endpoints.md) |
 | Know when the server runs, who may use it, how it is secured | [server-and-security.md](server-and-security.md) |
 | Find out what a broken app looks like and holds | [inspecting-a-running-app.md](inspecting-a-running-app.md) |

@@ -46,6 +46,10 @@ Section("Developer") { DebugTraceButton() }            // opens captured; review
 line lands in an in-memory ring, which the in-app console and traces read. It also goes to
 the unified log, so Xcode and `log stream` still work. Nothing is written to disk.
 
+Logging is its own dependency-free product, `DebugLog` (Linux-clean), that `DebugTrace` re-exports: a
+package that only logs links `DebugLog`, and any other logger or sink plugs into its hub
+([Docs/logging-and-privacy.md](Docs/logging-and-privacy.md#the-facility-debuglog)).
+
 ```swift
 static let net = DebugLogger(subsystem: "com.example.app", category: "Net")
 

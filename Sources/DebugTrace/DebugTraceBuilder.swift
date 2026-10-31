@@ -1,4 +1,5 @@
 import CryptoKit
+import DebugLog
 import Foundation
 
 public struct DebugTraceFile: Codable, Sendable, Equatable {

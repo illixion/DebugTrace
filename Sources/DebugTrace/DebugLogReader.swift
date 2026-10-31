@@ -1,43 +1,6 @@
+import DebugLog
 import Foundation
 import OSLog
-
-public enum DebugLogLevel: String, CaseIterable, Sendable, Codable, Comparable {
-    case debug, info, notice, error, fault
-
-    var rank: Int {
-        switch self {
-        case .debug: 0
-        case .info: 1
-        case .notice: 2
-        case .error: 3
-        case .fault: 4
-        }
-    }
-
-    public static func < (lhs: DebugLogLevel, rhs: DebugLogLevel) -> Bool { lhs.rank < rhs.rank }
-
-    /// `Logger.warning` is `.error` underneath — os_log has no warning level.
-    init(_ level: OSLogEntryLog.Level) {
-        switch level {
-        case .debug: self = .debug
-        case .info: self = .info
-        case .notice: self = .notice
-        case .error: self = .error
-        case .fault: self = .fault
-        default: self = .info
-        }
-    }
-
-    var letter: String {
-        switch self {
-        case .debug: "D"
-        case .info: "I"
-        case .notice: "N"
-        case .error: "E"
-        case .fault: "F"
-        }
-    }
-}
 
 public struct DebugLogEntry: Codable, Sendable, Equatable {
     public let time: String

@@ -10,6 +10,10 @@ let package = Package(
     // Longwave's and Oneiros's Mac targets link it. watchOS is not declared.
     platforms: [.iOS(.v17), .tvOS(.v17), .visionOS(.v1), .macOS(.v14)],
     products: [
+        // The logging facility alone: `DebugLogger`, the sink protocol and hub,
+        // and the built-in sinks. No dependencies, Foundation and os only, and
+        // it builds on Linux. A package that only logs links this, not DebugTrace.
+        .library(name: "DebugLog", targets: ["DebugLog"]),
         // The registry, the trace builder and the log/breadcrumb readers.
         // Safe for App Store builds and extensions: no listener, no UI.
         .library(name: "DebugTrace", targets: ["DebugTrace"]),
@@ -23,7 +27,11 @@ let package = Package(
         .library(name: "DebugTraceInject", targets: ["DebugTraceInject"]),
     ],
     targets: [
-        .target(name: "DebugTrace"),
+        // Emitters and sinks for log lines. Depends on nothing, by design:
+        // see Docs/logging-and-privacy.md.
+        .target(name: "DebugLog"),
+        // Re-exports DebugLog, and is one sink on it plus the readers.
+        .target(name: "DebugTrace", dependencies: ["DebugLog"]),
         .target(name: "DebugTraceUI", dependencies: ["DebugTrace"]),
         .target(name: "DebugTraceServer", dependencies: ["DebugTrace", "DebugTraceSampler"]),
         // `_profile`'s stack walker: C, because the code that runs while another
@@ -31,7 +39,17 @@ let package = Package(
         .target(name: "DebugTraceSampler"),
         .target(name: "DebugTraceInject", dependencies: ["DebugTrace"]),
         .testTarget(name: "DebugTraceInjectTests", dependencies: ["DebugTraceInject", "DebugTraceServer"]),
+        .testTarget(name: "DebugLogTests", dependencies: ["DebugLog"]),
         .testTarget(name: "DebugTraceTests", dependencies: ["DebugTrace"]),
         .testTarget(name: "DebugTraceServerTests", dependencies: ["DebugTraceServer"]),
     ]
 )
+
+// Evaluated on Linux (RoboFrame's Pi kiosk builds RAVENet, which logs through
+// DebugLog), the package offers only the logging facility: everything else
+// needs Apple frameworks. `swift build` and `swift test` there then work.
+#if os(Linux)
+let portableTargets: Set<String> = ["DebugLog", "DebugLogTests"]
+package.targets.removeAll { !portableTargets.contains($0.name) }
+package.products.removeAll { !portableTargets.contains($0.name) }
+#endif

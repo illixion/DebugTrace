@@ -15,6 +15,10 @@ exception, decided with the user on 2026-09-29, for three reasons:
 - **It replaces RAVEEngine's `RAVEDebugServer` outright** (no compatibility shim; the user
   pushes all repos together, so there is no public desync).
 
+Logging is split out as `DebugLog`, a dependency-free product in this package (2026-10-31), so a
+RAVE target that only logs links that instead of everything here; see
+[logging-and-privacy.md](logging-and-privacy.md#the-facility-debuglog).
+
 It depends on neither RAVE package, and neither depends on it. A RAVE target that wants to
 contribute state (for example RAVEConsole's system monitor, or RAVEDiagnostics' metrics) does
 it from the app, by registering an endpoint.

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// How an interpolated value may be shown. Spelled like `OSLogPrivacy`, so a
@@ -59,7 +58,7 @@ public struct DebugLogPrivacy: Sendable, Equatable {
 /// Values are rendered to text when the message is built, which os_log
 /// defers. That is the price of keeping a copy in the in-process buffer;
 /// `DebugLogger.debug` takes its message lazily so hot paths can skip it.
-public struct DebugLogMessage: Sendable, ExpressibleByStringInterpolation {
+public struct DebugLogMessage: Sendable, ExpressibleByStringInterpolation, CustomStringConvertible {
     enum Segment: Sendable, Equatable {
         /// Literal text from the call site, and public values.
         case text(String)
@@ -178,6 +177,10 @@ public struct DebugLogMessage: Sendable, ExpressibleByStringInterpolation {
         !segments.contains { if case .hidden = $0 { true } else { false } }
     }
 
+    /// What `"\(message)"` prints: the exported form, so formatting a message
+    /// into a plain `String` can never publish a value that was not public.
+    public var description: String { redacted }
+
     /// For export: traces, the debug server, the clipboard, the OS log.
     /// Hidden values become `<private>` or their salted hash.
     public var redacted: String {
@@ -222,7 +225,10 @@ public struct DebugLogMessage: Sendable, ExpressibleByStringInterpolation {
     /// Development mode keeps private values for the device's own screen,
     /// but a sensitive value is never kept in either mode.
     func withholdingSensitiveValues() -> DebugLogMessage {
-        DebugLogMessage(segments: segments.map { segment in
+        guard segments.contains(where: { segment in
+            if case .hidden(_, let privacy) = segment { privacy.level == .sensitive } else { false }
+        }) else { return self }
+        return DebugLogMessage(segments: segments.map { segment in
             if case .hidden(let value, let privacy) = segment, privacy.level == .sensitive {
                 return .withheld(Self.placeholder(for: value, privacy))
             }
@@ -264,11 +270,18 @@ public enum DebugLogFloatFormat: Sendable {
 }
 
 /// The per-launch salt behind `mask: .hash`.
+///
+/// Swift's `Hasher` is SipHash keyed from the system's entropy at process
+/// start, so equal values match within one launch and nothing joins two
+/// launches; a salt of our own on top keeps that true when a developer pins
+/// `SWIFT_DETERMINISTIC_HASHING`. Foundation only, so it is the same on Linux.
 enum DebugLogSalt {
-    private static let salt: SymmetricKey = SymmetricKey(size: .bits256)
+    private static let salt = UInt64.random(in: .min ... .max)
 
     static func hash(_ value: String) -> String {
-        let code = HMAC<SHA256>.authenticationCode(for: Data(value.utf8), using: salt)
-        return code.prefix(4).map { String(format: "%02x", $0) }.joined()
+        var hasher = Hasher()
+        hasher.combine(salt)
+        hasher.combine(value)
+        return String(format: "%08x", UInt32(truncatingIfNeeded: hasher.finalize()))
     }
 }

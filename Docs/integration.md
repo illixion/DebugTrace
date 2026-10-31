@@ -19,7 +19,8 @@ below) and link these products to the **app target**:
 
 | Product | Needed for | Link when |
 |---|---|---|
-| `DebugTrace` | `DebugLogger`, `DebugSurface`, traces, breadcrumbs | always |
+| `DebugTrace` | `DebugLogger`, `DebugSurface`, traces, breadcrumbs (re-exports `DebugLog`) | always |
+| `DebugLog` | `DebugLogger` alone, no dependencies | a package that only logs; apps link `DebugTrace` instead |
 | `DebugTraceServer` | the HTTP + MCP server | you want agents or `curl` to reach the app |
 | `DebugTraceUI` | `DebugTraceButton`, the approval window, `@PatchRefresh` | the app has a UI (all of them do) |
 | `DebugTraceInject` | nothing: do **not** link it | `--inject` embeds the runtime for you |
@@ -27,7 +28,7 @@ below) and link these products to the **app target**:
 How to add them:
 
 - **A project that uses RAVESDK or RAVEEngine already links `DebugTrace` indirectly** (their
-  logging targets depend on it). It still needs the products above linked directly to import
+  logging targets depend on `DebugLog`, and `RAVEConsole`/`RAVEBrowser` on `DebugTrace`). It still needs the products above linked directly to import
   them from app code.
 - **There is no Xcode MCP tool for package references or product dependencies.** Edit
   `project.pbxproj` by hand: one `XCLocalSwiftPackageReference`, one `XCSwiftPackageProductDependency`

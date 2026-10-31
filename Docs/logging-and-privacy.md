@@ -3,6 +3,79 @@
 `DebugLogger`, what each privacy level does, and what leaves the device. Switching an app over is
 step 3 of [integration.md](integration.md#3-switch-logging-to-debuglogger).
 
+## The facility: `DebugLog`
+
+Logging is its own product, **`DebugLog`**, with no dependencies (Foundation and os only; it
+builds and tests on Linux, and has DebugTrace's floor: iOS 17, tvOS 17, visionOS 1, macOS 14).
+`DebugTrace` re-exports it (`@_exported import`), so `import DebugTrace` still gives every name
+an app uses and nothing at a call site changed.
+
+**Which product to link:**
+
+| You are | Link |
+|---|---|
+| A package or target that only logs (RAVENet, RAVEConsent, RAVEMedia, RAVEInput...) | `DebugLog` |
+| An app, or anything that reads logs, registers endpoints, builds a trace or shows the console | `DebugTrace` (it includes `DebugLog`) |
+| Code that must build on Linux | `DebugLog` |
+
+```
+emitters                         DebugLogHub (privacy mode applied once)            sinks
+DebugLogger (every app, RAVE) -> DebugLogHub.shared  ------------------------->  DebugLogSystemSink  os_log (Apple) / stderr (Linux)
+a bridge for another logger  -/  (add/remove sinks, thread-safe)  ------------>  DebugLogBuffer.shared  the in-memory ring
+                                                                 ------------>  DebugLogMirror  stderr for build-and-sign --log (DebugTrace)
+                                                                 ------------>  your sink: a file, a forwarder, a test capture
+```
+
+What is in `DebugLog`: `DebugLogger`, `DebugLogMessage` and the privacy labels, `DebugLogLevel`,
+`DebugPrivacyMode`, `DebugLogEvent`, `DebugLogSink`, `DebugLogHub`, `DebugLogClosureSink`, and two
+sinks: `DebugLogSystemSink` and `DebugLogBuffer` (the ring). What stays in `DebugTrace`: the readers
+(`DebugLogReader`, `OSLogStore`), the pattern redactor, breadcrumbs, the trace, the endpoints,
+`DebugLogMirror`. The ring is in the facility, not DebugTrace, on purpose: a library logs before the
+app has called anything of DebugTrace's, and the ring must already be listening or the in-app
+console would open without the early lines.
+
+**The hub applies the privacy mode, not each sink.** `DebugLogHub.privacyMode` (default
+`DebugPrivacyMode.detected`; `DebugTrace.configure` sets it) turns a message into what sinks may
+see before any sink does: in `.release` every value that is not public is gone, in `.development`
+a `.sensitive` one is. A sink cannot leak what the hub withheld. Show a message with
+`message.redacted` wherever it can leave the process, and `message.revealed` only on this
+device's own screen.
+
+**Adding an emitter.** Anything that has its own logging (a package that must not import
+DebugTrace, such as Vergence's `VergenceLog`) takes a hook and the app or a bridge target wires it
+to a `DebugLogger`. Build a `DebugLogMessage` value by value with each value's privacy, never from a
+finished `String` (`RAVEMediaLog.debugMessage` is the reference). Then
+`logger.emit(level, message)`, or `logger.info(message)`. A plain `String` you cannot classify is
+private by default: `logger.info("\(text)")`.
+
+**Adding a sink.**
+
+```swift
+struct FileSink: DebugLogSink {
+    func receive(_ event: DebugLogEvent) {          // quick, thread-safe, never logs into the hub
+        append(event.message.redacted)              // redacted: this leaves the process
+    }
+    func wantsDebug(subsystem: String, category: String) -> Bool { false }   // default
+}
+DebugLogHub.shared.addSink(FileSink())              // returns an id for removeSink
+```
+
+A closure is enough for a forwarder: `DebugLogHub.shared.addSink(DebugLogClosureSink { event in ... })`.
+A test that wants its lines alone makes its own hub: `DebugLogHub(sinks: [capture], privacyMode: .development)`
+and `DebugLogger(subsystem:category:hub:)`; a `DebugLogBuffer(mode: .development)` is itself a capture
+(`records()`), and `DebugLogger(subsystem:category:buffer:)` (DebugTrace) builds one on a private hub.
+A `.debug` line is built, and delivered, only if some sink's `wantsDebug` says yes.
+
+**Lines logged before `DebugTrace.configure`** reach the system log and the ring. The stderr mirror
+is added at configure (or the first read of `DebugTrace.configuration`) and replays the ring, so
+`device-console.log` still starts at launch.
+
+**Off Apple platforms** the system sink writes `[subsystem:category] level: text` to stderr, info
+and up unless `RAVE_LOG_DEBUG=1`, and the privacy mode is `release` unless `RAVE_LOG_PRIVATE=1`
+(then private values show, for debugging at the device). `mask: .hash` uses Swift's per-process
+`Hasher` there and on Apple platforms alike (CryptoKit's HMAC before the split), so it is
+stable within one launch and joins nothing across launches.
+
 Apps log through **`DebugLogger`**, a drop-in for `os.Logger`: the same method names and
 the same `\(value, privacy: .public)` spelling, so switching an app means changing its
 logger declarations, not its call sites. Each line goes to two places:
