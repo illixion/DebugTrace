@@ -340,6 +340,70 @@ opaque results and arm64e remain unsupported. There is no automatic state migrat
 One call patches one module; unsupported changes are refused before loading. This
 backend currently requires thin arm64 build products.
 
+### Explicit state generations
+
+An application can prepare a stable storage slot before its initial build and
+replace the value it contains through a patched boundary. For example, Apparition
+Lab's `Lab/EntryWorkflowState.swift` has a main-actor `Any` slot containing a
+`EntryWorkflowStateV1` value and a synchronous main-actor entry taking and returning
+`Int`. The slot and entry keep their original layouts and signatures. A patch adds
+`EntryWorkflowStateV2`, converts a V1 snapshot into a V2 candidate, validates and
+updates the candidate, then assigns it to the slot. Later calls cast to V2 and
+retain its added fields. A later patch can import V2 from the patch ledger and
+convert it into a separately named V3 with different fields.
+
+This is an explicit application migration using existing patch support. The
+runtime does not infer field mappings, find instances, rewrite heap objects or
+provide a migration transaction. Keep each generation's declaration unchanged.
+Keep the slot behind one owner and route every access through its boundary; typed
+instances must not escape into callbacks, tasks, views or other objects that would
+keep using a previous generation. Use scalar results or another unchanged external
+interface. This pattern belongs outside a stateless optimized implementation group.
+
+The initial supported pattern is a single main-actor slot with value payloads:
+
+1. Serialize every read, migration and write on the main actor, without `await`.
+2. Read the current generation with checked casts. Refuse an unrecognized value
+   without replacing it; never silently reset it or force-cast it to an old type.
+3. Construct a separate candidate using value data. Validate it before assigning
+   it. Rejection leaves the slot's old value intact. A struct containing mutable
+   reference objects is not an independent snapshot; do not mutate shared objects,
+   perform I/O, invoke callbacks or start tasks while preparing the candidate.
+4. Assign once after success. This is the application operation's publication
+   point. It is separate from the debugger's code-entry transaction.
+
+Migration happens lazily on the first successful call through the new entry,
+after the patch has loaded. A refused candidate leaves the **new code installed**
+and the old state intact so it can retry. Putting a migration in `inject --run`
+does not make it transactional with code publication: the snippet runs after entry
+replacement. Rolling the entry body back also does not roll back state. Old code
+must refuse a newer payload, or a forward patch must supply an explicit reverse
+conversion. Main-actor serialization covers this synchronous example; it does not
+establish safety for workers holding old state or for arbitrary active frames.
+
+The reproducible device experiment is in Apparition's
+`scripts/test-entry-state.py`, with complete replacement sources under
+`Lab/Patches/State*.swift`. Launch a fresh Apparition Lab with
+`--inject --inject-backend apparition --run --mcp`, then run the script on the
+build Mac with `--device AVP`. It restores its edited source in `finally`; relaunch
+the baseline lab before repeating. The live app finishes with V3 data and the
+original entry refusing it. Relaunch also resets the in-memory slot; persistence
+across relaunch requires an application storage format and its own migrations.
+
+Verified on physical AVP through `apparition inject` on 2026-10-31: starting with
+V1 total `20`, a rejected candidate returned `-2` and kept V1 total `20`; V2 calls
+produced `22:1:migrated` then `25:2`; V3 imported the patch-defined V2 and produced
+`29:[2, 4]` then `30:[2, 4, 1]`. Restoring the original body returned `-1` while V3
+still held total `30`. All calls used the same running process. These observations
+cover this owned value-slot example, not arbitrary application state.
+
+Before extending this into a runtime facility, the next scope is an opt-in owned
+slot with a checked generation identity, candidate validation and explicit failure
+reporting. Multiple slots would need one publication owner and a combined commit;
+workers would need a proven quiescence or snapshot protocol. General class layout
+replacement, SwiftUI state/identity migration and automatic instance discovery
+remain separate work.
+
 ### Observed optimized callers
 
 Apparition backend builds also request Swift/LLVM optimization remarks. Capture

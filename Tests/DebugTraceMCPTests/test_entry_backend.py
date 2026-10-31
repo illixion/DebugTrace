@@ -72,6 +72,15 @@ class EntryBackendTests(unittest.TestCase):
         self.assertIn('T:GenerationTwo', report['defines'])
         self.assertIn('struct GenerationTwo', source)
 
+    def test_state_generations_do_not_allow_changing_a_loaded_payload_layout(self):
+        old = BOUNDARY + '\nstruct StateV1 { var total: Int }\n'
+        for shape in ['var total: Int; var steps: Int', 'var total: String']:
+            with self.subTest(shape=shape):
+                new = old.replace('var total: Int', shape).replace('x + 1', 'x + 7')
+                report, _ = self.rewrite(old, new)
+                self.assertFalse(report['hasPatch'], report)
+                self.assertTrue(any('layouts' in item['reason'] for item in report['unpatchable']), report)
+
     def test_value_receiver_methods_keep_their_receiver_convention(self):
         for modifier in ['', 'mutating ', 'static ']:
             boundary = BOUNDARY.replace('public func', 'public ' + modifier + 'func')
