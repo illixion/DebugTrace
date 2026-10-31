@@ -274,3 +274,68 @@ The `inject` tool sends such a patch as raw DEFLATE with its inflated size (`enc
 and `_inject` inflates it into a buffer of exactly that size. Ordinary patches go as before. The runtime that
 does the inflating is embedded at build time, so an app launched before this existed says to relaunch with
 `build-and-sign --run --mcp --inject`.
+
+## Apparition native entry backend (experimental)
+
+`build-and-sign --inject-backend apparition --run --mcp` builds without
+`-enable-implicit-dynamic`. It keeps testability/private imports and records native
+entry symbols and their original instructions from the exact Mach-O products. Its
+DerivedData is separate from both ordinary builds and dynamic-replacement builds.
+The default `--inject` backend remains `dynamic`.
+
+Declare a small, synchronous top-level boundary before building:
+
+```swift
+@_silgen_name("debugtrace_entry_update")
+@inline(never)
+@_optimize(none)
+public func updateBoundary(_ input: Int) -> Int { input + 1 }
+```
+
+Use unique `debugtrace_entry_` names across the app and packages. The boundary is
+intentionally not optimized: its body must not acquire inlined or specialized copies
+that would retain old behavior. Keep it small; code outside these boundaries retains
+its normal optimization settings. This removes global replacement instrumentation,
+but is **not a measured application-performance claim**. It does not make arbitrary
+optimized functions patchable.
+
+Edit the boundary's body, then on the build Mac:
+
+```sh
+apparition inject com.example.app --device AVP --file Sources/Update.swift
+```
+
+The CLI verifies the live DebugTrace session and PID, attaches Apparition, invokes the
+same compile/sign/approval path as MCP `inject`, then detaches. `DEBUGTRACE_MCP` can
+name the installed `Tools/debugtrace-mcp`; otherwise the CLI uses
+`~/Projects/DebugTrace/Tools/debugtrace-mcp`. An ordinary dynamic build uses the same
+CLI command without debugger attachment. `--run` accepts the usual Swift snippet.
+For MCP directly, first run `apparition jit <bundle-id> --attach --device AVP`, then
+call `inject`; leave that debugger running until the call completes.
+
+The patch is still a development-signed dylib, loaded by dyld. This backend uses
+Apparition's debugger write access to redirect native entries; it does not implement
+an anonymous-memory Swift JIT or replace dyld. `_inject` accepts `backend: apparition`
+only through the existing code-patching approval. A signed manifest inside the dylib
+binds each entry to its original image UUID and instructions. `_patches` reports
+`debuggerAttached`; app listings report the locally recorded backend without querying
+any app.
+
+The private JIT26 extension `x16=0x4151` receives up to 64 fixed records (target address,
+16 expected bytes, 16 replacement bytes). During one all-stop breakpoint Apparition
+validates all records, refuses overlapping entries or a thread stopped inside an
+entry, checks expected instructions, writes and verifies the redirects, and restores
+attempted writes if one fails. An absolute ARM64 jump handles replacements beyond
+branch range. Build capture refuses entries shorter than 16 bytes or with a call in
+the overwritten prologue, which could leave an active return address inside it. Code
+and metadata remain loaded for the process lifetime. Never kill or detach a debugger
+mid-transaction; a transport or rollback failure requires relaunching the app.
+
+Supported edits are body changes at these boundaries and **new top-level type
+generations used by a changed boundary**. Later patches and snippets can import those
+generations through the existing patch ledger. Keep an old generation unchanged and
+introduce another named type to change its shape. Existing object layouts, protocol
+requirements, signatures, initializers, generic/async/throwing boundaries, methods,
+opaque results and arm64e remain unsupported. There is no automatic state migration.
+One call patches one module; unsupported changes are refused before loading. This
+backend currently requires thin arm64 build products.

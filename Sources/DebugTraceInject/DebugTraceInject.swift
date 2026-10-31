@@ -1,4 +1,6 @@
 import Compression
+import DebugTraceEntryBridge
+import MachO
 import DebugTrace
 import Foundation
 #if canImport(Darwin)
@@ -9,10 +11,11 @@ import Darwin
 /// dylib the Mac compiled and signed with the developer's own certificate,
 /// then runs its optional entry point.
 ///
-/// The patch replaces functions with Swift's `@_dynamicReplacement`, which
+/// The default backend replaces functions with Swift's `@_dynamicReplacement`, which
 /// needs the app built with `-enable-testing`, `-Xfrontend
 /// -enable-implicit-dynamic` and `-Xfrontend -enable-private-imports`
-/// (`build-and-sign --inject` sets all three). The OS only loads a dylib
+/// (`build-and-sign --inject` sets all three). The Apparition backend instead redirects
+/// explicit native entries through its debugger. The OS only loads a dylib
 /// signed by the team that signed the app, so the bearer token alone can't
 /// make the app run code: whoever sends a patch needs the signing key too.
 ///
@@ -58,6 +61,7 @@ public enum DebugTraceInject {
                 .string("patch", "the signed dylib, base64 (deflated first when encoding=deflate)", required: true),
                 .string("label", "what the patch is, for the load history", default: "patch"),
                 .string("encoding", "raw: the dylib's bytes; deflate: raw DEFLATE (RFC 1951) of them, for a patch whose symbol names (a large SwiftUI body's types) would not fit the request limit", default: "raw", choices: ["raw", "deflate"]),
+                .string("backend", "dynamic: Swift replacement; apparition: debugger-coordinated native entry replacement", default: "dynamic", choices: ["dynamic", "apparition"]),
                 .integer("bytes", "encoding=deflate: the dylib's size once inflated, required so the output buffer is bounded", range: 1...maxPatchBytes),
             ],
             destructive: true,
@@ -72,19 +76,20 @@ public enum DebugTraceInject {
                 guard let size = arguments.int("bytes") else {
                     throw DebugError.invalidArgument("encoding=deflate needs bytes", hint: "send the dylib's uncompressed size as `bytes`")
                 }
-                return try load(try inflate(data, expecting: size), label: arguments.string("label") ?? "patch")
+                return try load(try inflate(data, expecting: size), label: arguments.string("label") ?? "patch", backend: arguments.string("backend") ?? "dynamic")
             }
-            return try load(data, label: arguments.string("label") ?? "patch")
+            return try load(data, label: arguments.string("label") ?? "patch", backend: arguments.string("backend") ?? "dynamic")
         })
         surface.register(.query(
             "_patches", "Patches loaded into this run, oldest first. Empty after a relaunch: a patch lives only as long as the process.",
             trace: .never
         ) { _ in
-            PatchList(patches: Self.loaded, generation: Self.generation)
+            PatchList(debuggerAttached: debugtrace_entry_traced() != 0, patches: Self.loaded, generation: Self.generation)
         })
     }
 
     struct PatchList: Encodable {
+        let debuggerAttached: Bool
         let patches: [LoadedPatch]
         let generation: Int
     }
@@ -118,7 +123,12 @@ public enum DebugTraceInject {
 
     /// Writes `data` where the app can load it, `dlopen`s it, and runs its entry.
     @MainActor
-    static func load(_ data: Data, label: String) throws -> LoadReply {
+    static func load(_ data: Data, label: String, backend: String = "dynamic") throws -> LoadReply {
+        if backend == "apparition" {
+            guard debugtrace_entry_traced() != 0 else {
+                throw DebugError(.failedPrecondition, "Apparition is not attached", hint: "run apparition jit <bundle-id> --attach --device <device>, then retry the patch")
+            }
+        }
         guard DebugTrace.privacy == .development else {
             throw DebugError(.forbidden, "patching does not run in release builds",
                              hint: "install a development build from build-and-sign --inject")
@@ -138,6 +148,7 @@ public enum DebugTraceInject {
             throw DebugError(.failedPrecondition, "the app refused the patch: \(reason)",
                              hint: Self.hint(forLoadFailure: reason))
         }
+        if backend == "apparition" { try applyEntries(handle) }
         var output: String?
         if let symbol = dlsym(handle, "debugtrace_patch_entry") {
             let entry = unsafeBitCast(symbol, to: Entry.self)
@@ -153,6 +164,68 @@ public enum DebugTraceInject {
         // DebugTraceUI's `@PatchRefresh` and friends listen by name: the runtime is embedded, not linked.
         NotificationCenter.default.post(name: Notification.Name("com.illixion.debugtrace.patchLoaded"), object: nil)
         return LoadReply(loaded: patch, generation: generation, output: output, patchCount: loaded.count)
+    }
+
+    // Expected bytes are maintained by the process, never accepted from an HTTP client.
+    // Each signed manifest binds its entries to the exact original Mach-O image UUID.
+    @MainActor private static var entryBytes: [String: [UInt8]] = [:]
+    private struct EntryManifest: Decodable {
+        struct Entry: Decodable { let symbol: String; let replacement: String; let uuid: String; let bytes: [UInt8] }
+        let version: Int
+        let entries: [Entry]
+    }
+
+    @MainActor private static func applyEntries(_ handle: UnsafeMutableRawPointer) throws {
+        func refuse(_ message: String) -> DebugError {
+            DebugError(.failedPrecondition, message, hint: "rebuild the app and retry with Apparition attached; no entry change was accepted")
+        }
+        guard let getter = dlsym(handle, "debugtrace_entry_manifest") else { throw refuse("the signed patch has no entry manifest") }
+        let get = unsafeBitCast(getter, to: (@convention(c) () -> UnsafeMutablePointer<CChar>?).self)
+        guard let text = get() else { throw refuse("the entry manifest is empty") }
+        defer { free(text) }
+        let manifest = try JSONDecoder().decode(EntryManifest.self, from: Data(String(cString: text).utf8))
+        guard manifest.version == 1, !manifest.entries.isEmpty, manifest.entries.count <= 64,
+              Set(manifest.entries.map(\.symbol)).count == manifest.entries.count else { throw refuse("invalid entry manifest") }
+        var words: [UInt64] = []
+        var next: [String: [UInt8]] = [:]
+        for entry in manifest.entries {
+            guard entry.symbol.hasPrefix("debugtrace_entry_"), entry.bytes.count == 16,
+                  let original = dlsym(UnsafeMutableRawPointer(bitPattern: -2), entry.symbol),
+                  let replacement = dlsym(handle, entry.replacement) else { throw refuse("entry symbols are missing") }
+            var info = Dl_info()
+            guard dladdr(original, &info) != 0, let base = info.dli_fbase,
+                  imageUUID(base) == entry.uuid.uppercased() else { throw refuse("entry image UUID does not match the build") }
+            let expected = entryBytes[entry.symbol] ?? entry.bytes
+            guard Array(UnsafeRawBufferPointer(start: original, count: 16)) == expected else { throw refuse("entry bytes do not match the last committed generation") }
+            let address = UInt64(UInt(bitPattern: replacement))
+            // ldr x16, #8; br x16; <absolute address>. arm64e is refused by the bridge.
+            let jump: [UInt8] = [0x50, 0, 0, 0x58, 0, 2, 0x1f, 0xd6] + (0..<8).map { UInt8(truncatingIfNeeded: address >> ($0 * 8)) }
+            words.append(UInt64(UInt(bitPattern: original)))
+            for bytes in [expected, jump] {
+                for offset in stride(from: 0, to: 16, by: 8) {
+                    words.append((0..<8).reduce(UInt64(0)) { $0 | UInt64(bytes[offset + $1]) << ($1 * 8) })
+                }
+            }
+            next[entry.symbol] = jump
+        }
+        let status = words.withUnsafeBufferPointer { debugtrace_entry_commit($0.baseAddress!, UInt64(manifest.entries.count)) }
+        guard status == 0 else { throw refuse("Apparition refused the entry transaction (status \(status))") }
+        entryBytes.merge(next) { _, new in new }
+    }
+
+    private static func imageUUID(_ base: UnsafeMutableRawPointer) -> String? {
+        let header = base.assumingMemoryBound(to: mach_header_64.self).pointee
+        guard header.magic == MH_MAGIC_64, header.cputype == CPU_TYPE_ARM64 else { return nil }
+        var cursor = base.advanced(by: MemoryLayout<mach_header_64>.size)
+        for _ in 0..<header.ncmds {
+            let command = cursor.assumingMemoryBound(to: load_command.self).pointee
+            if command.cmd == LC_UUID {
+                let uuid = cursor.assumingMemoryBound(to: uuid_command.self).pointee.uuid
+                return UUID(uuid: uuid).uuidString
+            }
+            cursor = cursor.advanced(by: Int(command.cmdsize))
+        }
+        return nil
     }
 
     static func hint(forLoadFailure reason: String) -> String {

@@ -40,6 +40,8 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+from entry_backend import product_entries
 REWRITER_DIR = os.path.join(HERE, "Rewriter")
 REWRITER_SOURCES = [os.path.join(REWRITER_DIR, name) for name in ("main.swift", "BuildConfig.swift")]
 STATE_HOME = os.path.expanduser(os.environ.get("XDG_STATE_HOME") or "~/.local/state")
@@ -154,6 +156,12 @@ def command_capture(options):
     # Which modules this build made replaceable. An up-to-date module keeps
     # the arguments an earlier build recorded, which may be from a build with
     # another scope, so its arguments alone can't say.
+    state["backend"] = options.backend
+    if options.backend == "apparition":
+        try:
+            state["entries"] = product_entries(options.products)
+        except (ValueError, OSError) as error:
+            raise Failure(str(error), "build a thin arm64 app with unique entry boundary symbols")
     state["scope"] = options.scope
     state["products"] = options.products
     state["root"] = options.root
@@ -578,14 +586,17 @@ def command_patch(options):
     # Only modules built with implicit dynamic replacement can be patched:
     # INJECT_SCOPE=app builds the app's own module that way and leaves its
     # packages fully optimized.
+    backend = state.get("backend", "dynamic")
     fixed = sorted({where[p] for p in changed if not replaceable(state["modules"][where[p]], where[p], state)})
-    if fixed:
+    if fixed and backend != "apparition":
         raise Failure(
             f"{', '.join(fixed)} was built without live patching, so its code cannot be replaced",
             "this build patches only the app's own module (INJECT_SCOPE=app); to patch package code, rebuild "
             "with INJECT_SCOPE=all build-and-sign --run --mcp --inject, or move the change into the app",
             rebuildNeeded=True, modules=fixed)
 
+    if backend == "apparition" and len({where[p] for p in changed}) > 1:
+        raise Failure("entry transactions currently support one module per call", "pass files from a single module; no patch was applied")
     work = tempfile.mkdtemp(prefix="debugtrace-inject-")
     tool = rewriter()
     ledger = load_ledger(options.dir)
@@ -621,7 +632,7 @@ def command_patch(options):
             json.dump(earlier, handle)
         run = subprocess.run([tool, "--old", os.path.join(live, path.lstrip("/")), "--new", path, "--module", module,
                               "--source-file", basename, "--out", patch_file, "--check-out", check_file,
-                              "--config", config_file, "--earlier", earlier_file, "--patch-name", names[module]]
+                              "--config", config_file, "--earlier", earlier_file, "--patch-name", names[module], "--backend", backend]
                              + (["--built", os.path.join(built, path.lstrip("/"))]
                                 if os.path.isfile(os.path.join(built, path.lstrip("/"))) else []),
                              capture_output=True, text=True)
@@ -641,7 +652,21 @@ def command_patch(options):
 
     dylibs, timings = [], {"rewriteMs": round((time.monotonic() - started) * 1000), "compileMs": 0}
     for number, (module, sources) in enumerate(per_module.items()):
+        label_sources = sorted(os.path.basename(s) for s in sources)
         search = [patches_dir, modules_dir]
+        if backend == "apparition":
+            entries = []
+            for report in reports.values():
+                for entry in report.get("entries", []):
+                    original = state.get("entries", {}).get(entry["symbol"])
+                    if original is None:
+                        raise Failure(f"{entry['symbol']} is not an exported entry in this build", "rebuild the app with this boundary declared before injecting", rebuildNeeded=True)
+                    entries.append({**entry, **original})
+            manifest = json.dumps({"version": 1, "entries": entries}, separators=(",", ":"))
+            manifest_source = os.path.join(work, "EntryManifest.swift")
+            with open(manifest_source, "w") as handle:
+                handle.write('import Darwin\n@_cdecl("debugtrace_entry_manifest")\npublic func manifest() -> UnsafeMutablePointer<CChar>? { strdup(' + json.dumps(manifest) + ') }\n')
+            sources = sources + [manifest_source]
         compiling = start_compile(state, module, sources, names[module], work, module_name=names[module],
                                   emit_module=modules_dir, search=search)
         if module in checks:
@@ -659,8 +684,8 @@ def command_patch(options):
             if refused:
                 raise Failure("this change cannot be applied to the running app", OPAQUE_HINT, rebuildNeeded=True,
                               because=refused, files=reports)
-        dylibs.append({"module": module, "path": dylib, "label": f"{module}: " + ", ".join(
-            sorted(os.path.basename(s) for s in sources))})
+        dylibs.append({"module": module, "path": dylib, "backend": backend, "label": f"{module}: " + ", ".join(
+            label_sources)})
         record.append({"name": names[module], "module": module, "swiftmodule": os.path.join(modules_dir, f"{names[module]}.swiftmodule"),
                        "files": {os.path.basename(path): report_for(reports, path, root)["defines"] for path in changed
                                  if where[path] == module and report_for(reports, path, root)["hasPatch"]}})
@@ -757,7 +782,17 @@ def command_runtime(options):
     build made for patching can carry the runtime without the app linking it."""
     state = load_state(options.dir)
     work = tempfile.mkdtemp(prefix="debugtrace-runtime-")
-    dylib, ms = compile_now(state, state["appModule"], [os.path.realpath(RUNTIME_SOURCE)], "Runtime", work)
+    bridge = os.path.realpath(os.path.join(HERE, "../../Sources/DebugTraceEntryBridge"))
+    args = state["modules"][state["appModule"]]["args"]
+    clang = ["xcrun", "clang", "-c", os.path.join(bridge, "bridge.c"), "-I", os.path.join(bridge, "include"), "-o", os.path.join(work, "bridge.o")]
+    for flag, mapped in [("-target", "-target"), ("-sdk", "-isysroot")]:
+        if flag in args:
+            clang += [mapped, args[args.index(flag) + 1]]
+    built = subprocess.run(clang, capture_output=True, text=True)
+    if built.returncode:
+        raise Failure("could not compile the entry bridge", built.stderr[-800:])
+    state["modules"][state["appModule"]]["args"] += ["-I", os.path.join(bridge, "include")]
+    dylib, ms = compile_now(state, state["appModule"], [os.path.realpath(RUNTIME_SOURCE), os.path.join(work, "bridge.o")], "Runtime", work)
     os.makedirs(os.path.dirname(os.path.abspath(options.out)), exist_ok=True)
     shutil.copyfile(dylib, options.out)
     say(ok=True, path=options.out, compileMs=ms, module=state["appModule"])
@@ -806,6 +841,7 @@ def main():
     capture.add_argument("--root", required=True)
     capture.add_argument("--app-module", default="")
     capture.add_argument("--products", required=True)
+    capture.add_argument("--backend", choices=["dynamic", "apparition"], default="dynamic")
     capture.add_argument("--scope", choices=["all", "app"], default="all")
     patch = sub.add_parser("patch")
     patch.add_argument("--dir", required=True)

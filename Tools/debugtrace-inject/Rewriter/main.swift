@@ -31,6 +31,7 @@ import SwiftParser
 import SwiftSyntax
 
 struct Report: Encodable {
+    var entries: [[String: String]] = []
     var patched: [String] = []
     var added: [String] = []
     var unpatchable: [Problem] = []
@@ -411,6 +412,75 @@ let new = index(newSource)
 
 /// What the running app has as built, when known. Something the live file has and the build lacks
 /// was added by an earlier patch, so it exists only in that patch's module.
+// Entry patching deliberately has no implicit-dynamic flags. Only explicit, non-optimized
+// boundaries are eligible: all other code retains the build's optimization settings.
+if argument("--backend") == "apparition" {
+    var result = Report()
+    var source = "@_private(sourceFile: \"\(sourceFile)\") import \(module)\n"
+    for name in earlier.privateImports ?? [] { source += "@_private(sourceFile: \"\(sourceFile)\") import \(name)\n" }
+    for name in earlier.testableImports ?? [] { source += "@testable import \(name)\n" }
+    source += parsed(newSource).statements.compactMap { $0.item.as(ImportDeclSyntax.self)?.description }.joined(separator: "\n")
+    let additions = new.types.keys.filter { old.types[$0] == nil && new.parents[$0] == "" }.sorted()
+    func addedType(_ id: String) -> Bool { additions.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + " ") } }
+    let existingShapes = new.shapes.filter { !addedType($0.key) }
+    let existingCallables = new.callables.filter { !addedType($0.value.path) }
+    if old.shapes != existingShapes || Set(old.callables.keys) != Set(existingCallables.keys) || old.opaque != new.opaque {
+        result.unpatchable.append(.init(decl: sourceFile, reason: "entry patching requires unchanged declarations and layouts; rebuild for a signature, type or storage change"))
+    }
+    for key in new.order {
+        guard let now = new.callables[key], let before = old.callables[key] else { continue }
+        if now.decorations != before.decorations {
+            result.unpatchable.append(.init(decl: now.selector, reason: "entry boundary attributes must match the running build"))
+            continue
+        }
+        guard now.bodyTokens != before.bodyTokens else { continue }
+        guard now.path.isEmpty, var function = now.node.as(FunctionDeclSyntax.self),
+              function.genericParameterClause == nil, function.genericWhereClause == nil,
+              function.signature.effectSpecifiers == nil,
+              !hasOpaqueResult(now),
+              !function.signature.parameterClause.description.contains("@autoclosure"),
+              !function.signature.parameterClause.description.contains("some "),
+              !function.signature.parameterClause.description.contains("..."),
+              !function.modifiers.contains(where: { ["dynamic", "nonisolated"].contains($0.name.text) }) else {
+            result.unpatchable.append(.init(decl: now.selector, reason: "this backend supports synchronous, non-generic top-level entry boundaries only"))
+            continue
+        }
+        let attributes = function.attributes.compactMap { $0.as(AttributeSyntax.self) }
+        let names = attributes.map { tokens($0) }
+        let symbolAttribute = attributes.first { $0.attributeName.description == "_silgen_name" }
+        let symbol = symbolAttribute?.description.split(separator: "\"").dropFirst().first.map(String.init) ?? ""
+        guard symbol.hasPrefix("debugtrace_entry_"), symbol.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }),
+              names.contains("@ inline ( never )"), names.contains("@ _optimize ( none )"),
+              attributes.allSatisfy({ ["_silgen_name", "inline", "_optimize", "MainActor", "available"].contains($0.attributeName.description) }) else {
+            result.unpatchable.append(.init(decl: now.selector, reason: "declare the boundary in the build with @_silgen_name(\"debugtrace_entry_NAME\"), @inline(never), and @_optimize(none); these prevent stale optimized copies"))
+            continue
+        }
+        let replacement = "debugtrace_replacement_" + fileTag(sourceFile) + "_" + String(result.entries.count)
+        function.attributes = AttributeListSyntax(function.attributes.filter { $0.as(AttributeSyntax.self)?.attributeName.description != "_silgen_name" })
+        function.modifiers = DeclModifierListSyntax([DeclModifierSyntax(name: .keyword(.public), trailingTrivia: .space)])
+        function.name = .identifier(replacement)
+        source += "\n@_silgen_name(\"\(replacement)\")\n" + function.description + "\n"
+        result.entries.append(["symbol": symbol, "replacement": replacement])
+        result.patched.append(now.selector)
+    }
+    for id in additions {
+        if (earlier.defined ?? []).contains("T:" + id) {
+            result.unpatchable.append(.init(decl: id, reason: "this type generation is already loaded; use a new name"))
+        } else if let type = new.types[id] {
+            source += "\n" + type.description + "\n"
+            result.added.append(id)
+            result.defines.append("T:" + id)
+        }
+    }
+    if !additions.isEmpty && result.entries.isEmpty {
+        result.unpatchable.append(.init(decl: sourceFile, reason: "add the new type generation together with a changed entry boundary that uses it"))
+    }
+    result.hasPatch = !result.entries.isEmpty && result.unpatchable.isEmpty
+    try source.write(toFile: outPath, atomically: true, encoding: .utf8)
+    print(String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
+    exit(0)
+}
+
 let built: Index? = argument("--built").flatMap { try? String(contentsOfFile: $0, encoding: .utf8) }.map(index)
 let earlierAdded = Set(old.callables.keys.filter { built != nil && built!.callables[$0] == nil })
 /// Restating is the fallback for a file whose earlier patches can't be imported: they predate the ledger.

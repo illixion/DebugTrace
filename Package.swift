@@ -37,7 +37,8 @@ let package = Package(
         // `_profile`'s stack walker: C, because the code that runs while another
         // thread is suspended must not allocate or touch the Swift runtime.
         .target(name: "DebugTraceSampler"),
-        .target(name: "DebugTraceInject", dependencies: ["DebugTrace"]),
+        .target(name: "DebugTraceEntryBridge"),
+        .target(name: "DebugTraceInject", dependencies: ["DebugTrace", "DebugTraceEntryBridge"]),
         .testTarget(name: "DebugTraceInjectTests", dependencies: ["DebugTraceInject", "DebugTraceServer"]),
         .testTarget(name: "DebugLogTests", dependencies: ["DebugLog"]),
         .testTarget(name: "DebugTraceTests", dependencies: ["DebugTrace"]),
