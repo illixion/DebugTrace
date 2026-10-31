@@ -339,3 +339,35 @@ requirements, signatures, initializers, generic/async/throwing boundaries, class
 opaque results and arm64e remain unsupported. There is no automatic state migration.
 One call patches one module; unsupported changes are refused before loading. This
 backend currently requires thin arm64 build products.
+
+### Observed optimized callers
+
+Apparition backend builds also request Swift/LLVM optimization remarks. Capture
+collects the known module/source `.opt.yaml` outputs into
+`build/inject/optimization-records/` (before the final source-provenance snapshot)
+and indexes them in `build/inject/callers.json`. Existing records are retained
+across incremental builds. The index includes record digests, source fingerprints,
+and the build's entry-image UUIDs/instructions. Compiler records are not trace
+uploads or app logs.
+
+Query the compiled source location before considering a broader patch:
+
+```sh
+Tools/debugtrace-inject/debugtrace-inject callers --dir /path/to/App/build/inject \
+  --file Sources/Model.swift --line 42 --transitive
+```
+
+Without `--line`, the query includes observed callees throughout that file.
+`--transitive` follows recorded caller declaration locations; when a specialization
+remark lacks that location, `unresolvedCallerSymbols` lists the continuation it
+cannot follow. `sourceMatchesBuild` compares the current file to the capture's
+fingerprint. Results refer to the captured build, even after successful patches.
+
+**This is diagnostic evidence, not a complete invalidation graph.** Every reply
+has `complete: false`. Missing edges do not establish independence. LLVM-only
+records may lack source locations, some compiler transformations have no remark,
+and retained incremental records can over-report dependencies after a declaration
+is removed. Counts of unparsed relevant records are included. The query never
+relaxes boundary restrictions or authorizes writes. General optimized patching
+still needs complete dependency coverage, ABI checks, and replacement of all
+required callers/specializations before publication.

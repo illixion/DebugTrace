@@ -7,6 +7,7 @@ debugtrace-inject: the Mac side of live code patching. Standard library only.
     patch     turn the files edited since into a signed dylib per module
     commit    remember that those edits are now live in the running app
     reset     the app was relaunched: what runs is the build again
+    callers   query observed optimizer dependencies; never authorizes broader patching
 
 `debugtrace-mcp`'s `inject` tool is the front door; this does the work and prints JSON.
 
@@ -17,6 +18,8 @@ State lives in <project>/build/inject (build-and-sign passes it as --out):
     live/          the sources as the running app has them (build/ plus what was injected)
     patches.json   the ledger: every patch the running app loaded, its module and what it declared
     patches/       those patches' .swiftmodule files
+    callers.json   observed optimization dependencies and source fingerprints (incomplete)
+    optimization-records/ compiler remarks retained across incremental builds
 
 A patch is diffed against live/, not build/: a function the agent changed and then
 changed back differs from the injected version, so it is replaced again and the app
@@ -42,6 +45,7 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from entry_backend import product_entries
+from caller_dependencies import capture_records, affected_callers, caller_closure, stage_records
 REWRITER_DIR = os.path.join(HERE, "Rewriter")
 REWRITER_SOURCES = [os.path.join(REWRITER_DIR, name) for name in ("main.swift", "BuildConfig.swift")]
 STATE_HOME = os.path.expanduser(os.environ.get("XDG_STATE_HOME") or "~/.local/state")
@@ -61,14 +65,14 @@ BAS = os.environ.get("DEBUGTRACE_BAS") or os.path.expanduser("~/bin/build-and-si
 
 # Arguments of the build's own compile command that a patch compile must not carry.
 DROP_WITH_VALUE = {
-    "-module-name", "-output-file-map", "-emit-localized-strings-path", "-emit-module-path",
+    "-module-name", "-output-file-map", "-save-optimization-record-path", "-save-optimization-record-passes", "-emit-localized-strings-path", "-emit-module-path",
     "-emit-objc-header-path", "-const-gather-protocols-list", "-dependency-scan-serialize-diagnostics-path",
     "-clang-build-session-file", "-working-directory", "-num-threads", "-clang-scanner-module-cache-path",
     "-sdk-module-cache-path", "-index-store-path", "-emit-module-interface-path", "-emit-const-values-path",
     "-serialize-diagnostics-path", "-emit-private-module-interface-path", "-emit-package-module-interface-path",
 }
 DROP_FLAGS = {
-    "-c", "-emit-dependencies", "-emit-module", "-serialize-diagnostics", "-save-temps", "-no-color-diagnostics",
+    "-c", "-save-optimization-record", "-emit-dependencies", "-emit-module", "-serialize-diagnostics", "-save-temps", "-no-color-diagnostics",
     "-explicit-module-build", "-validate-clang-modules-once", "-emit-objc-header", "-emit-const-values",
     "-whole-module-optimization", "-no-emit-module-separately-wmo", "-emit-localized-strings", "-profile-generate",
     "-profile-coverage-mapping", "-g", "-index-ignore-system-modules", "-incremental", "-enable-batch-mode",
@@ -172,6 +176,23 @@ def command_capture(options):
                     if os.path.isfile(p) and "/DerivedSources/" not in p and "/DerivedData/" not in p})
     snapshot(options.root, every, os.path.join(out, "build"))
     snapshot(options.root, every, os.path.join(out, "live"))
+    records_directory = getattr(options, "optimization_records", None)
+    if options.backend == "apparition" and records_directory:
+        staged_directory = os.path.join(out, "optimization-records")
+        origins = stage_records(staged_directory, state["modules"], state["root"])
+        graph = capture_records(staged_directory, every)
+        extra = capture_records(records_directory, [])
+        graph["records"] += extra["records"]
+        graph["edges"] += extra["edges"]
+        graph["unparsedRelevantRecords"] += extra["unparsedRelevantRecords"]
+        graph["collectedFrom"] = origins
+        graph["buildEntries"] = state.get("entries", {})
+        with open(os.path.join(out, "callers.json"), "w") as handle:
+            json.dump(graph, handle)
+        state["callerRecords"] = {"files": len(graph["records"]), "observedEdges": len(graph["edges"]),
+                                  "unparsedRelevantRecords": graph["unparsedRelevantRecords"], "complete": False}
+    else:
+        state.pop("callerRecords", None)
     state["capturedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with open(state_path, "w") as handle:
         json.dump(state, handle, indent=1)
@@ -831,6 +852,32 @@ def command_reset(options):
     say(ok=True, note="live sources reset to the build")
 
 
+def command_callers(options):
+    state = load_state(options.dir)
+    if not state.get("callerRecords"):
+        raise Failure("this build has no captured optimizer records", "rebuild with the current build-and-sign --inject-backend apparition")
+    try:
+        with open(os.path.join(options.dir, "callers.json")) as handle:
+            graph = json.load(handle)
+    except (OSError, ValueError):
+        raise Failure("the captured caller records are missing or invalid", "rebuild the app to capture them again")
+    file = os.path.realpath(os.path.join(state["root"], options.file))
+    if file not in graph["sourceSHA256"]:
+        raise Failure("the file was not part of the captured build", "select a compiled source file from this build")
+    edges, unresolved = (caller_closure(graph, file, options.line) if options.transitive
+                         else (affected_callers(graph, file, options.line), []))
+    try:
+        current = read(file)
+    except FileNotFoundError:
+        current = None
+    except OSError:
+        raise Failure("could not read the current source file", "check its permissions, or query a readable source from this build")
+    say(ok=True, complete=False, limitation=graph["limitation"], transitive=options.transitive,
+        unresolvedCallerSymbols=unresolved, sourceExists=current is not None,
+        sourceMatchesBuild=current is not None and hashlib.sha256(current).hexdigest() == graph["sourceSHA256"][file],
+        observedCallers=edges, capture=state["callerRecords"])
+
+
 def main():
     parser = argparse.ArgumentParser(prog="debugtrace-inject", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -841,6 +888,7 @@ def main():
     capture.add_argument("--root", required=True)
     capture.add_argument("--app-module", default="")
     capture.add_argument("--products", required=True)
+    capture.add_argument("--optimization-records", help="build intermediates containing .opt.yaml remarks")
     capture.add_argument("--backend", choices=["dynamic", "apparition"], default="dynamic")
     capture.add_argument("--scope", choices=["all", "app"], default="all")
     patch = sub.add_parser("patch")
@@ -857,9 +905,14 @@ def main():
     runtime.add_argument("--out", required=True)
     reset = sub.add_parser("reset")
     reset.add_argument("--dir", required=True)
+    callers = sub.add_parser("callers", help="query observed optimizer dependencies; never authorizes patching")
+    callers.add_argument("--dir", required=True)
+    callers.add_argument("--file", required=True)
+    callers.add_argument("--line", type=int)
+    callers.add_argument("--transitive", action="store_true", help="follow observed caller declaration locations; report unresolved continuations")
     options = parser.parse_args()
     handler = {"capture": command_capture, "patch": command_patch, "commit": command_commit, "reset": command_reset,
-               "runtime": command_runtime}
+               "runtime": command_runtime, "callers": command_callers}
     try:
         handler[options.command](options)
     except Failure as failure:
