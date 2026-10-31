@@ -453,11 +453,11 @@ def describe(session):
 
 def resolve(app):
     sessions = live_sessions()
-    if not sessions:
-        raise ToolError("no app is running with its debug server",
-                        "open a dev build signed by build-and-sign on a device on this network, or launch one "
-                        "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`")
     if not app:
+        if not sessions:
+            raise ToolError("no app is running with its debug server",
+                            "open a dev build signed by build-and-sign on a device on this network, or launch one "
+                            "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`")
         if len(sessions) == 1:
             return sessions[0]
         names = ", ".join(s.get("appName") or s.get("bundleId") for s in sessions)
@@ -473,7 +473,7 @@ def resolve(app):
         # advertisement (notably when several headsets share the LAN). Refresh
         # a few times before reporting that the device has no running apps.
         if not on_device:
-            for _ in range(3):
+            for _ in range(4):
                 time.sleep(0.4)
                 _discovery["sessions"] = discovered_sessions()
                 _discovery["at"] = time.monotonic()
@@ -483,9 +483,42 @@ def resolve(app):
                     break
         if not on_device:
             devices = sorted({s.get("device") for s in sessions if s.get("device")})
-            raise ToolError(f"no running app is on a device named '{device}'",
-                            f"devices with apps running: {', '.join(devices) or 'none'}")
-        sessions = on_device
+            # Bonjour can omit a live service from a short browse. For an
+            # explicitly named target, fall back to its private launch record;
+            # verified() authenticates _info and checks the bundle before any
+            # endpoint is called. Listing apps never uses this path.
+            recorded = [s for s in session_records()
+                        if (s.get("device") or "").lower() == device
+                        and wanted in {(s.get("bundleId") or "").lower(),
+                                       (s.get("appName") or "").lower(),
+                                       (s.get("bundleId") or "").lower().rsplit(".", 1)[-1]}
+                        and s.get("token") and s.get("url")]
+            if recorded:
+                sessions = [recorded[-1]]
+            else:
+                raise ToolError(f"no running app is on a device named '{device}'",
+                                f"devices with apps running: {', '.join(devices) or 'none'}")
+        else:
+            sessions = on_device
+        # Bonjour may see other apps on this device but omit this target. Use
+        # its private launch record as a candidate; verified() authenticates
+        # the token and confirms the bundle before the request proceeds.
+        if not any(wanted in {(s.get("bundleId") or "").lower(),
+                              (s.get("appName") or "").lower(),
+                              (s.get("bundleId") or "").lower().rsplit(".", 1)[-1]}
+                   for s in sessions):
+            recorded = [s for s in session_records()
+                        if (s.get("device") or "").lower() == device
+                        and wanted in {(s.get("bundleId") or "").lower(),
+                                       (s.get("appName") or "").lower(),
+                                       (s.get("bundleId") or "").lower().rsplit(".", 1)[-1]}
+                        and s.get("token") and s.get("url")]
+            if recorded:
+                sessions.append(recorded[-1])
+    elif not sessions:
+        raise ToolError("no app is running with its debug server",
+                        "open a dev build signed by build-and-sign on a device on this network, or launch one "
+                        "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`")
 
     def keys(session):
         bundle = (session.get("bundleId") or "").lower()

@@ -423,14 +423,27 @@ class ResolveAcrossDevices(unittest.TestCase):
 
     def test_device_qualified_lookup_retries_a_missed_bonjour_browse(self):
         saved = (mcp.live_sessions, mcp.discovered_sessions, mcp.time.sleep, dict(mcp._discovery))
-        attempts = iter(([dict(self.SESSIONS[0])], [dict(self.SESSIONS[1])]))
-        mcp.live_sessions = lambda: next(attempts, [dict(self.SESSIONS[1])])
         mcp.discovered_sessions = lambda: []
         mcp.time.sleep = lambda _: None
         try:
-            self.assertEqual(mcp.resolve("Hypnos@AVP")["device"], "AVP")
+            for first_result in ([], [dict(self.SESSIONS[0])]):
+                attempts = iter((first_result, [dict(self.SESSIONS[1])]))
+                mcp.live_sessions = lambda: next(attempts, [dict(self.SESSIONS[1])])
+                self.assertEqual(mcp.resolve("Hypnos@AVP")["device"], "AVP")
         finally:
             mcp.live_sessions, mcp.discovered_sessions, mcp.time.sleep, mcp._discovery = saved
+
+    def test_device_qualified_lookup_can_use_authenticated_launch_record(self):
+        saved = (mcp.live_sessions, mcp.discovered_sessions, mcp.session_records, mcp.time.sleep, dict(mcp._discovery))
+        record = dict(self.SESSIONS[1], token="private-token", url="http://avp:8644")
+        mcp.live_sessions = lambda: []
+        mcp.discovered_sessions = lambda: []
+        mcp.session_records = lambda: [record]
+        mcp.time.sleep = lambda _: None
+        try:
+            self.assertEqual(mcp.resolve("Hypnos@AVP"), record)
+        finally:
+            mcp.live_sessions, mcp.discovered_sessions, mcp.session_records, mcp.time.sleep, mcp._discovery = saved
 
 
 class ListingReachesNoApp(unittest.TestCase):

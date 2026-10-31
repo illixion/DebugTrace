@@ -411,8 +411,10 @@ arguments or callbacks. Expressions may use parameters, local values, direct cal
 to group helpers, scalar operations and explicit `Swift` scalar constructors.
 Stored state, nested types, protocol conformances, external state/calls, closures,
 macros, local functions, namespace metatypes and escaping helper references are
-refused. Keep models, endpoint registration and UI in another file, passing scalar
-inputs to the group and applying its results there. Existing active frames may
+refused. Scalar control flow such as `if` and `switch` is allowed when its conditions,
+patterns and bodies stay within the same local values and operations. Keep models,
+endpoint registration and UI in another file, passing scalar inputs to the group and
+applying its results there. Existing active frames may
 finish their old generation; the patch is not a migration of live state.
 
 Before compiling and signing the dylib, the driver compiles **both the prior and
