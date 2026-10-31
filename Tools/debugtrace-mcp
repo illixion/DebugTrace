@@ -468,6 +468,19 @@ def resolve(app):
     if "@" in wanted:
         wanted, device = (part.strip() for part in wanted.rsplit("@", 1))
         on_device = [s for s in sessions if (s.get("device") or "").lower() == device]
+        # A one-shot CLI process performs its own short Bonjour browse. The
+        # device may be serving normally while that first browse misses its
+        # advertisement (notably when several headsets share the LAN). Refresh
+        # a few times before reporting that the device has no running apps.
+        if not on_device:
+            for _ in range(3):
+                time.sleep(0.4)
+                _discovery["sessions"] = discovered_sessions()
+                _discovery["at"] = time.monotonic()
+                sessions = live_sessions()
+                on_device = [s for s in sessions if (s.get("device") or "").lower() == device]
+                if on_device:
+                    break
         if not on_device:
             devices = sorted({s.get("device") for s in sessions if s.get("device")})
             raise ToolError(f"no running app is on a device named '{device}'",

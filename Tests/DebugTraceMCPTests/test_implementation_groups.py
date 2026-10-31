@@ -70,6 +70,20 @@ class ImplementationGroupTests(unittest.TestCase):
             function.argtypes, function.restype = [ctypes.c_longlong], ctypes.c_longlong
             self.assertEqual(function(10), 71)
 
+    def test_private_helpers_can_branch_on_scalar_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = GROUP.replace(
+                'static func leaf(_ value: Int) -> Int { value &* 3 }',
+                'static func leaf(_ value: Int) -> Int { if value < 0 { return 0 }; return value &* 3 }')
+            base = Path(folder)
+            (base/'Group.swift').write_text(source)
+            sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx', '--show-sdk-path'], text=True).strip()
+            sil = subprocess.check_output(['xcrun', 'swiftc', '-O', '-emit-silgen', '-module-name', 'GroupHost',
+                '-sdk', sdk, '-target', 'arm64-apple-macosx14.0', str(base/'Group.swift')], text=True)
+            rejected = audit_sil(sil, 'GroupHost', expected_entries={
+                'debugtrace_entry_group_first', 'debugtrace_entry_group_second'})
+            self.assertEqual(rejected, [])
+
     def test_refuses_open_graphs_state_callbacks_and_unsupported_root_signatures(self):
         bad = [GROUP.replace('value &* 3', 'external(value)'),
                GROUP.replace('value &* 3', '{ value &* 3 }()'),

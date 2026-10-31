@@ -421,6 +421,17 @@ class ResolveAcrossDevices(unittest.TestCase):
             mcp.resolve("xrTimer@ATV")
         self.assertIn("AVP", caught.exception.hint)
 
+    def test_device_qualified_lookup_retries_a_missed_bonjour_browse(self):
+        saved = (mcp.live_sessions, mcp.discovered_sessions, mcp.time.sleep, dict(mcp._discovery))
+        attempts = iter(([dict(self.SESSIONS[0])], [dict(self.SESSIONS[1])]))
+        mcp.live_sessions = lambda: next(attempts, [dict(self.SESSIONS[1])])
+        mcp.discovered_sessions = lambda: []
+        mcp.time.sleep = lambda _: None
+        try:
+            self.assertEqual(mcp.resolve("Hypnos@AVP")["device"], "AVP")
+        finally:
+            mcp.live_sessions, mcp.discovered_sessions, mcp.time.sleep, mcp._discovery = saved
+
 
 class ListingReachesNoApp(unittest.TestCase):
     """Any request makes the device ask "Allow debug access?"; listing must not."""
