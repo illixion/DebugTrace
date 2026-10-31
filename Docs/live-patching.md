@@ -371,3 +371,62 @@ is removed. Counts of unparsed relevant records are included. The query never
 relaxes boundary restrictions or authorizes writes. General optimized patching
 still needs complete dependency coverage, ABI checks, and replacement of all
 required callers/specializations before publication.
+
+### Recompiling a private optimized implementation group
+
+A helper graph can be recompiled safely as a unit without treating optimizer
+remarks as complete. Put it in a dedicated Swift file containing only imports,
+private enums whose names begin with `DebugTraceImplementation`, and explicit
+native entry functions. For example:
+
+```swift
+private enum DebugTraceImplementationMath {
+    @inline(__always)
+    static func leaf(_ value: Int) -> Int { value &* 3 }
+    static func caller(_ value: Int) -> Int { leaf(value) &+ 1 }
+}
+
+@_silgen_name("debugtrace_entry_compute")
+@inline(never)
+@_optimize(none)
+public func compute(_ value: Int, _ offset: Int) -> Int {
+    DebugTraceImplementationMath.caller(value) &+ offset
+}
+```
+
+Declare the namespace and entry functions before the initial build. Helpers retain
+the module's normal optimization, including inlining and constant specialization
+inside the group. Editing a helper causes **every entry in that file** to be
+regenerated, including entries whose bodies did not change. All helper code is
+compiled into the new patch module, so new entry calls use that generation instead
+of the old optimized helpers. Private helper signatures and helper additions/removals
+can change together with their internal callers; public entry signatures stay fixed.
+The reply lists automatically regenerated entries in `recompiled` and namespaces in
+`implementationGroups`.
+
+The supported group is deliberately state-free: namespaces contain static,
+synchronous, non-generic functions only. Functions accept and return scalar types
+(`Int`/`UInt` widths, `Bool`, `Float`, `Double`, `String`, or `Void`), with no default
+arguments or callbacks. Expressions may use parameters, local values, direct calls
+to group helpers, scalar operations and explicit `Swift` scalar constructors.
+Stored state, nested types, protocol conformances, external state/calls, closures,
+macros, local functions, namespace metatypes and escaping helper references are
+refused. Keep models, endpoint registration and UI in another file, passing scalar
+inputs to the group and applying its results there. Existing active frames may
+finish their old generation; the patch is not a migration of live state.
+
+Before compiling and signing the dylib, the driver compiles **both the prior and
+replacement groups** to raw SIL and verifies entry bodies and referenced symbol
+ownership. Calls or global accesses outside Swift and the new patch module are
+rejected. This catches semantic dependencies a syntax check alone would miss, such
+as an application-defined operator behind scalar arithmetic. Both generations must
+pass, since an old external operation could have retained a callback. No compiler
+remark can override this check. Separate files in the same patch may still use the
+ordinary boundary backend; only group files receive this additional audit.
+
+Entry size/prologue checks still apply: the original entry needs at least 16 bytes,
+and cannot make a call inside the overwritten prologue. A very small forwarding
+wrapper can fail that check. Publication remains one debugger-coordinated entry
+transaction, with signed code and the existing device approval. This feature does
+not support arbitrary optimized functions, cross-module caller replacement, class
+layout changes or automatic state migration.

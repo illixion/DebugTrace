@@ -818,6 +818,9 @@ def inject_session(arguments, session, directory):
         summary.setdefault("patched", []).extend(f"{relative}: {name}" for name in report.get("patched", []))
         if report.get("added"):
             summary.setdefault("added", []).extend(f"{relative}: {name}" for name in report["added"])
+        for field in ("recompiled", "implementationGroups"):
+            if report.get(field):
+                summary.setdefault(field, []).extend(f"{relative}: {name}" for name in report[field])
     if patch_warnings(plan):
         summary["warnings"] = patch_warnings(plan)
         summary["warningsNote"] = ("the patch applied, but not everything you edited did what the source says; "

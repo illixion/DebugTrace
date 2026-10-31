@@ -32,6 +32,8 @@ import SwiftSyntax
 
 struct Report: Encodable {
     var entries: [[String: String]] = []
+    var implementationGroups: [String] = []
+    var recompiled: [String] = []
     var patched: [String] = []
     var added: [String] = []
     var unpatchable: [Problem] = []
@@ -420,20 +422,32 @@ if argument("--backend") == "apparition" {
     for name in earlier.privateImports ?? [] { source += "@_private(sourceFile: \"\(sourceFile)\") import \(name)\n" }
     for name in earlier.testableImports ?? [] { source += "@testable import \(name)\n" }
     source += parsed(newSource).statements.compactMap { $0.item.as(ImportDeclSyntax.self)?.description }.joined(separator: "\n")
+    let implementation = implementationPlan(old: old, new: new, source: newSource)
+    result.unpatchable += implementation.problems
+    result.unpatchable += implementationPlan(old: old, new: old, source: oldSource).problems
+    result.implementationGroups = implementation.names.sorted()
+    let recompileImplementation = implementation.changed || (argument("--implementation-audit") == "yes" && !implementation.names.isEmpty)
+    func inImplementation(_ id: String) -> Bool {
+        implementation.names.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + " ") }
+    }
     let additions = new.types.keys.filter { old.types[$0] == nil && new.parents[$0] == "" }.sorted()
     func addedType(_ id: String) -> Bool { additions.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + " ") } }
-    let existingShapes = new.shapes.filter { !addedType($0.key) }
-    let existingCallables = new.callables.filter { !addedType($0.value.path) }
-    if old.shapes != existingShapes || Set(old.callables.keys) != Set(existingCallables.keys) || old.opaque != new.opaque {
+    let existingShapes = new.shapes.filter { !addedType($0.key) && !inImplementation($0.key) }
+    let originalShapes = old.shapes.filter { !inImplementation($0.key) }
+    let existingCallables = new.callables.filter { !addedType($0.value.path) && !inImplementation($0.value.path) }
+    let originalCallables = old.callables.filter { !inImplementation($0.value.path) }
+    if originalShapes != existingShapes || Set(originalCallables.keys) != Set(existingCallables.keys) || old.opaque != new.opaque {
         result.unpatchable.append(.init(decl: sourceFile, reason: "entry patching requires unchanged declarations and layouts; rebuild for a signature, type or storage change"))
     }
     for key in new.order {
         guard let now = new.callables[key], let before = old.callables[key] else { continue }
+        if inImplementation(now.path) { continue }
         if now.decorations != before.decorations {
             result.unpatchable.append(.init(decl: now.selector, reason: "entry boundary attributes must match the running build"))
             continue
         }
-        guard now.bodyTokens != before.bodyTokens else { continue }
+        guard now.bodyTokens != before.bodyTokens || recompileImplementation else { continue }
+        if now.bodyTokens == before.bodyTokens { result.recompiled.append(now.selector) }
         // A value receiver's exact layout comes from the imported original module.
         // Generic receivers and reference dispatch need separate ABI validation.
         let receiver = new.types[now.path]?.as(StructDeclSyntax.self)
@@ -470,6 +484,7 @@ if argument("--backend") == "apparition" {
         result.entries.append(["symbol": symbol, "replacement": replacement])
         result.patched.append(now.path.isEmpty ? now.selector : now.path + "." + now.selector)
     }
+    if !result.entries.isEmpty { source += "\n" + implementation.declarations }
     for id in additions {
         if (earlier.defined ?? []).contains("T:" + id) {
             result.unpatchable.append(.init(decl: id, reason: "this type generation is already loaded; use a new name"))

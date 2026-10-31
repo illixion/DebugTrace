@@ -45,9 +45,10 @@ import time
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from entry_backend import product_entries
+from implementation_audit import audit_sil
 from caller_dependencies import capture_records, affected_callers, caller_closure, stage_records
 REWRITER_DIR = os.path.join(HERE, "Rewriter")
-REWRITER_SOURCES = [os.path.join(REWRITER_DIR, name) for name in ("main.swift", "BuildConfig.swift")]
+REWRITER_SOURCES = [os.path.join(REWRITER_DIR, name) for name in ("main.swift", "BuildConfig.swift", "ImplementationGroup.swift")]
 STATE_HOME = os.path.expanduser(os.environ.get("XDG_STATE_HOME") or "~/.local/state")
 
 
@@ -626,6 +627,7 @@ def command_patch(options):
     modules_dir = os.path.join(work, "modules")
     os.makedirs(modules_dir)
     reports, per_module, problems, checks = {}, {}, [], {}
+    group_sources = {}
     names, record = {}, []
     compiler = None
     started = time.monotonic()
@@ -665,6 +667,17 @@ def command_patch(options):
         problems += [{"file": basename, **p} for p in report["unpatchable"]]
         if report["hasPatch"]:
             per_module.setdefault(module, []).append(patch_file)
+            if report.get("implementationGroups"):
+                # Validate the prior generation too: source-level closure alone cannot
+                # detect an imported operator with an escaping @autoclosure.
+                before_command = list(run.args)
+                before_command[before_command.index("--new") + 1] = os.path.join(live, path.lstrip("/"))
+                before_command[before_command.index("--out") + 1] = check_file
+                before_command += ["--implementation-audit", "yes"]
+                prepared = subprocess.run(before_command, capture_output=True, text=True)
+                if prepared.returncode or json.loads(prepared.stdout).get("unpatchable"):
+                    raise Failure("could not validate the prior implementation group", "rebuild instead; no patch was applied", rebuildNeeded=True)
+                group_sources.setdefault(module, []).append((patch_file, check_file, [entry["replacement"] for entry in report["entries"]]))
             if report.get("opaqueChecks"):
                 checks.setdefault(module, []).append((patch_file, check_file, basename, report["opaqueChecks"]))
     if problems:
@@ -676,6 +689,18 @@ def command_patch(options):
         label_sources = sorted(os.path.basename(s) for s in sources)
         search = [patches_dir, modules_dir]
         if backend == "apparition":
+            if group_sources.get(module):
+                for generation, index in (("prior", 1), ("replacement", 0)):
+                    audit_sources = [pair[index] for pair in group_sources[module]]
+                    sil, ms = compile_now(state, module, audit_sources, names[module] + "-" + generation + "-audit", work,
+                                          module_name=names[module], search=search, emit_sil=True)
+                    timings["compileMs"] += ms
+                    try:
+                        rejected = audit_sil(read(sil).decode("utf-8"), names[module], [entry for pair in group_sources[module] for entry in pair[2]])
+                    except ValueError as error:
+                        raise Failure(str(error), "rebuild instead; the implementation group could not be validated", rebuildNeeded=True)
+                    if rejected:
+                        raise Failure(f"the {generation} implementation group references code or state outside its new module and Swift", "keep implementation groups self-contained; no patch was signed or applied", rebuildNeeded=True, externalSymbols=rejected[:20])
             entries = []
             for report in reports.values():
                 for entry in report.get("entries", []):
