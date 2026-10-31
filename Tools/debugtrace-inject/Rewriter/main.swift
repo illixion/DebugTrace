@@ -434,7 +434,12 @@ if argument("--backend") == "apparition" {
             continue
         }
         guard now.bodyTokens != before.bodyTokens else { continue }
-        guard now.path.isEmpty, var function = now.node.as(FunctionDeclSyntax.self),
+        // A value receiver's exact layout comes from the imported original module.
+        // Generic receivers and reference dispatch need separate ABI validation.
+        let receiver = new.types[now.path]?.as(StructDeclSyntax.self)
+        let valueReceiver = receiver != nil && receiver?.genericParameterClause == nil && receiver?.inheritanceClause == nil
+            && !now.path.contains(".") && (new.parents[now.path] ?? "") == ""
+        guard (now.path.isEmpty || valueReceiver), var function = now.node.as(FunctionDeclSyntax.self),
               function.genericParameterClause == nil, function.genericWhereClause == nil,
               function.signature.effectSpecifiers == nil,
               !hasOpaqueResult(now),
@@ -442,7 +447,7 @@ if argument("--backend") == "apparition" {
               !function.signature.parameterClause.description.contains("some "),
               !function.signature.parameterClause.description.contains("..."),
               !function.modifiers.contains(where: { ["dynamic", "nonisolated"].contains($0.name.text) }) else {
-            result.unpatchable.append(.init(decl: now.selector, reason: "this backend supports synchronous, non-generic top-level entry boundaries only"))
+            result.unpatchable.append(.init(decl: now.selector, reason: "this backend supports synchronous, non-generic top-level functions and methods on non-generic top-level structs only"))
             continue
         }
         let attributes = function.attributes.compactMap { $0.as(AttributeSyntax.self) }
@@ -457,11 +462,13 @@ if argument("--backend") == "apparition" {
         }
         let replacement = "debugtrace_replacement_" + fileTag(sourceFile) + "_" + String(result.entries.count)
         function.attributes = AttributeListSyntax(function.attributes.filter { $0.as(AttributeSyntax.self)?.attributeName.description != "_silgen_name" })
-        function.modifiers = DeclModifierListSyntax([DeclModifierSyntax(name: .keyword(.public), trailingTrivia: .space)])
+        let receiverModifiers = function.modifiers.filter { ["static", "mutating", "nonmutating"].contains($0.name.text) }
+        function.modifiers = DeclModifierListSyntax([DeclModifierSyntax(name: .keyword(.public), trailingTrivia: .space)] + Array(receiverModifiers))
         function.name = .identifier(replacement)
-        source += "\n@_silgen_name(\"\(replacement)\")\n" + function.description + "\n"
+        let declaration = "@_silgen_name(\"\(replacement)\")\n" + function.description
+        source += "\n" + wrapped(declaration, in: now.path) + "\n"
         result.entries.append(["symbol": symbol, "replacement": replacement])
-        result.patched.append(now.selector)
+        result.patched.append(now.path.isEmpty ? now.selector : now.path + "." + now.selector)
     }
     for id in additions {
         if (earlier.defined ?? []).contains("T:" + id) {

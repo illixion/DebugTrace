@@ -71,3 +71,31 @@ class EntryBackendTests(unittest.TestCase):
         self.assertTrue(report['hasPatch'], report)
         self.assertIn('T:GenerationTwo', report['defines'])
         self.assertIn('struct GenerationTwo', source)
+
+    def test_value_receiver_methods_keep_their_receiver_convention(self):
+        for modifier in ['', 'mutating ', 'static ']:
+            boundary = BOUNDARY.replace('public func', 'public ' + modifier + 'func')
+            old = 'public struct Counter {\n' + boundary + '\n}'
+            report, source = self.rewrite(old, old.replace('x + 1', 'x + 7'))
+            self.assertTrue(report['hasPatch'], report)
+            self.assertIn('extension Counter', source)
+            if modifier:
+                self.assertIn(modifier + 'func', source)
+            with tempfile.TemporaryDirectory() as folder:
+                base = Path(folder)
+                (base/'Entry.swift').write_text(old)
+                result = subprocess.run(['xcrun', 'swiftc', '-O', '-enable-testing', '-Xfrontend', '-enable-private-imports',
+                    '-emit-library', '-emit-module', '-module-name', 'EntryApp', str(base/'Entry.swift'),
+                    '-o', str(base/'EntryApp.dylib'), '-emit-module-path', str(base/'EntryApp.swiftmodule')], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (base/'Patch.swift').write_text(source)
+                result = subprocess.run(['xcrun', 'swiftc', '-O', '-I', folder, '-emit-library', '-module-name', 'EntryPatch',
+                    str(base/'Patch.swift'), '-Xlinker', '-undefined', '-Xlinker', 'dynamic_lookup', '-o', str(base/'Patch.dylib')], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_reference_and_generic_receivers_remain_refused(self):
+        for header in ['public class Counter', 'public struct Counter<T>', 'public struct Counter: Sendable']:
+            old = header + ' {\n' + BOUNDARY + '\n}'
+            report, _ = self.rewrite(old, old.replace('x + 1', 'x + 7'))
+            self.assertFalse(report['hasPatch'], report)
+            self.assertTrue(report['unpatchable'])

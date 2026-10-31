@@ -283,7 +283,7 @@ entry symbols and their original instructions from the exact Mach-O products. It
 DerivedData is separate from both ordinary builds and dynamic-replacement builds.
 The default `--inject` backend remains `dynamic`.
 
-Declare a small, synchronous top-level boundary before building:
+Declare a small, synchronous top-level boundary before building (or put the same attributes on a method of a non-generic top-level struct):
 
 ```swift
 @_silgen_name("debugtrace_entry_update")
@@ -331,11 +331,11 @@ the overwritten prologue, which could leave an active return address inside it. 
 and metadata remain loaded for the process lifetime. Never kill or detach a debugger
 mid-transaction; a transport or rollback failure requires relaunching the app.
 
-Supported edits are body changes at these boundaries and **new top-level type
+Supported edits are body changes at these boundaries (top-level functions, and instance, mutating or static methods of non-generic top-level structs without protocol conformances) and **new top-level type
 generations used by a changed boundary**. Later patches and snippets can import those
 generations through the existing patch ledger. Keep an old generation unchanged and
 introduce another named type to change its shape. Existing object layouts, protocol
-requirements, signatures, initializers, generic/async/throwing boundaries, methods,
+requirements, signatures, initializers, generic/async/throwing boundaries, class and generic-receiver methods, protocol dispatch,
 opaque results and arm64e remain unsupported. There is no automatic state migration.
 One call patches one module; unsupported changes are refused before loading. This
 backend currently requires thin arm64 build products.
