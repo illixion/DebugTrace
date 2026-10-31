@@ -17,8 +17,8 @@ public struct DebugApprovalRequest: Sendable {
     public let detail: String?
 
     /// What the person is being asked to allow. Code patching is asked for
-    /// separately, and again for every patch, because it makes the app run
-    /// code a client sent rather than only answering queries.
+    /// separately, and again for every patch unless the person chose "for 15 Minutes",
+    /// because it makes the app run code a client sent rather than only answering queries.
     public enum Purpose: Sendable {
         case access
         case codePatching
@@ -59,12 +59,13 @@ public struct DebugApprovalRequest: Sendable {
 
 public enum DebugApprovalDecision: Sendable {
     /// How long "Allow for 15 Minutes" lasts.
-    public static let screenWindow: Duration = .seconds(15 * 60)
+    public static let allowanceWindow: Duration = .seconds(15 * 60)
 
-    /// Until the app quits (for code patching: this one patch).
+    /// Until the app quits (for code patching and screen capture: this one patch or capture).
     case allowOnce
-    /// Screen capture only: this client may capture for `DebugApprovalDecision.screenWindow`.
-    /// Anywhere else it counts as `allowOnce`.
+    /// Code patching and screen capture only: this client may do that kind of thing again for
+    /// `DebugApprovalDecision.allowanceWindow`, without being asked. Each kind has its own
+    /// window. For plain access it counts as `allowOnce`.
     case allowForAWhile
     /// Every launch of this build (`CFBundleVersion`), for this client name.
     case allowForBuild

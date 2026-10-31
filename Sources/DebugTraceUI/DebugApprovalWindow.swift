@@ -191,7 +191,7 @@ struct DebugApprovalView: View {
                     if request.purpose == .access {
                         Button("Always for This Build") { center.respond(.access(.allowForBuild)) }
                     }
-                    if request.purpose == .screenCapture {
+                    if request.purpose == .screenCapture || request.purpose == .codePatching {
                         Button("Allow for 15 Minutes") { center.respond(.access(.allowForAWhile)) }
                     }
                     Button("Don't Allow", role: .cancel) { center.respond(.access(.deny)) }

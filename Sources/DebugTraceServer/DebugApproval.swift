@@ -55,8 +55,9 @@ final class DebugApprovals {
     private var nextInLine: [CheckedContinuation<Void, Never>] = []
     private var declinesSinceOffer = 0
     private var silencedUntil: Date?
-    /// Clients the person allowed to capture the screen for a while, and until when.
-    private var screenAllowedUntil: [String: Date] = [:]
+    /// Clients the person allowed to patch code or capture the screen for a while, and until when.
+    /// Keyed by purpose and client name, so a window for one kind covers nothing else.
+    private var allowedUntil: [String: Date] = [:]
     private let now: @Sendable () -> Date
 
     init(mode: DebugApproval, defaults: UserDefaults = .standard,
@@ -88,8 +89,8 @@ final class DebugApprovals {
         // nor a decline carries over to the next patch. Each call gets a key of
         // its own, so two patches sent together are two prompts, never one answer.
         let client = purpose == .access ? name : "\(purpose):\(UUID().uuidString)"
-        // Screen capture can be allowed for a while, per client name, instead of per capture.
-        if purpose == .screenCapture, let until = screenAllowedUntil[name], until > now() { return .allowed }
+        // Patching and screen capture can be allowed for a while, per client name, instead of per call.
+        if allowedForAWhile(name, purpose) { return .allowed }
         if purpose == .access, let decision = decided[client] { return decision ? .allowed : .declined }
         if purpose == .access, (defaults.stringArray(forKey: rememberedKey) ?? []).contains(client) {
             decided[client] = true
@@ -119,6 +120,11 @@ final class DebugApprovals {
         return answer
     }
 
+    private func allowedForAWhile(_ name: String, _ purpose: DebugApprovalRequest.Purpose) -> Bool {
+        guard purpose != .access, let until = allowedUntil["\(purpose):\(name)"] else { return false }
+        return until > now()
+    }
+
     /// One client's turn at the screen, queued behind any prompt already up.
     private func prompt(_ client: String, name: String, appName: String,
                         purpose: DebugApprovalRequest.Purpose, detail: String?) async -> Answer {
@@ -129,6 +135,8 @@ final class DebugApprovals {
         // Everyone who asked gave up while it queued: a flood of names left
         // behind no stack of prompts. The next request asks afresh.
         guard waiting[client, default: 0] > 0 else { return .waiting }
+        // An answer of "for 15 minutes" to a prompt ahead of this one covers it too.
+        if allowedForAWhile(name, purpose) { return .allowed }
         let request = DebugApprovalRequest(client: name, appName: appName, purpose: purpose, detail: detail)
         let decision: DebugApprovalDecision
         let chime = chimeWhilePrompting(DebugApprovalChime.Kind(purpose))
@@ -138,13 +146,13 @@ final class DebugApprovals {
         case .ask: decision = await DebugApprovalPrompt.ask(request)
         case .allowAll: decision = .allowOnce
         }
-        // One patch, one answer: nothing about it is kept. A capture is the same, except for
-        // the person's explicit "for 15 minutes".
-        if purpose == .codePatching { return decision == .deny ? .declined : .allowed }
-        if purpose == .screenCapture {
+        // One patch, one answer: nothing about it is kept, and neither is a capture's, except
+        // for the person's explicit "for 15 minutes" (this client, this kind of request, in
+        // memory only). "Always for This Build" is never honoured for either.
+        if purpose != .access {
             if decision == .allowForAWhile {
-                let (seconds, _) = DebugApprovalDecision.screenWindow.components
-                screenAllowedUntil[name] = now().addingTimeInterval(Double(seconds))
+                let (seconds, _) = DebugApprovalDecision.allowanceWindow.components
+                allowedUntil["\(purpose):\(name)"] = now().addingTimeInterval(Double(seconds))
             }
             return decision == .deny ? .declined : .allowed
         }
@@ -238,7 +246,7 @@ enum DebugApprovalPrompt {
         let buttons: [(String, DebugApprovalDecision)]
         switch request.purpose {
         case .access: buttons = [("Allow", .allowOnce), ("Always for This Build", .allowForBuild)]
-        case .codePatching: buttons = [("Allow This Patch", .allowOnce)]
+        case .codePatching: buttons = [("Allow This Patch", .allowOnce), ("Allow for 15 Minutes", .allowForAWhile)]
         case .screenCapture: buttons = [("Allow This Capture", .allowOnce), ("Allow for 15 Minutes", .allowForAWhile)]
         }
         return await alert(title: request.title, message: request.message, buttons: buttons,

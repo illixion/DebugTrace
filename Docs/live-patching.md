@@ -95,8 +95,10 @@ name) still cannot make the app run code without the signing key. On top of that
 `destructive`, needs the on-device approval like every command **plus its own prompt**
 ("Allow code changes?": `DebugApprovalRequest.purpose == .codePatching`, asked for **every
 patch** (and for each `run` snippet), with the client's label for it and its size; "Allow This Patch" /
-"Don't Allow" only, nothing remembered: not for the build, not for the launch, and a decline covers that
-patch only; it does not count toward the silence offer; `DebugTraceServer.codePatchingEndpoints` lists the gated names),
+"Allow for 15 Minutes" / "Don't Allow". "Allow for 15 Minutes" lets that client name patch (and `run`)
+again without asking for 15 minutes (`DebugApprovalDecision.allowanceWindow`), in memory only, so a
+relaunch asks again, and it covers nothing but patching: screen capture keeps its own window. Nothing
+else is remembered: not for the build, not for the launch, and a decline covers that patch only; it does not count toward the silence offer; `DebugTraceServer.codePatchingEndpoints` lists the gated names),
 refuses in release privacy mode,
 and the product is separate so a **submission build leaves it unlinked** (code that loads
 executable code at runtime is not something to ship to the App Store; `register` also no-ops in

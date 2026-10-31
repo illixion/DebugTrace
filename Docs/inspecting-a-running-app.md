@@ -63,7 +63,7 @@ Showing the screen needs the person at the device, like patching, but asked a li
 - **Every call asks**, with "Allow This Capture" or "Don't Allow". A decline covers that call only.
 - **"Allow for 15 Minutes"** lets that client capture without asking again for 15 minutes, for both
   tools. It is remembered in memory only (not across launches), per client name, and covers nothing but
-  screen capture: patching still asks for every patch.
+  screen capture: patching has its own "Allow for 15 Minutes" and still asks when that has not been chosen.
 - Debug access must already be allowed; the capture prompt comes on top of it.
 
 An agent should therefore capture when it needs to see something, not poll. A reply that says it is

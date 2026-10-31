@@ -210,6 +210,70 @@ import Testing
         #expect(asked == 6)
     }
 
+    @Test func patchesAskEachTimeUnlessAllowedForFifteenMinutes() async {
+        let defaults = UserDefaults(suiteName: "DebugTraceApprovalTests-\(UUID().uuidString)")!
+        let clock = Clock(Date(timeIntervalSince1970: 1_000_000))
+        var answers: [DebugApprovalDecision] = [.allowOnce, .deny, .allowForAWhile]
+        var asked: [DebugApprovalRequest.Purpose] = []
+        let mode = DebugApproval.custom { request in
+            asked.append(request.purpose)
+            return answers.removeFirst()
+        }
+        let approvals = DebugApprovals(mode: mode, defaults: defaults, build: "abc1234", now: { clock.now })
+        func patch(_ name: String = "Agent") async -> DebugApprovals.Answer {
+            await approvals.allowed(name, appName: "App", purpose: .codePatching, detail: "a patch", timeout: .seconds(1))
+        }
+        #expect(await patch() == .allowed)        // this patch only
+        #expect(await patch() == .declined)       // asked again; a decline covers one patch
+        #expect(await patch() == .allowed)        // "for 15 minutes"
+        #expect(asked.count == 3)
+        clock.now.addTimeInterval(14 * 60)
+        #expect(await patch() == .allowed)        // inside the window: not asked
+        #expect(asked.count == 3)
+        // The window belongs to the client and to patching: a screen capture, another client and
+        // access still ask.
+        answers = [.deny, .deny]
+        #expect(await patch("Other") == .declined)
+        #expect(await approvals.allowed("Agent", appName: "App", purpose: .screenCapture, timeout: .seconds(1)) == .declined)
+        #expect(asked.count == 5)
+        clock.now.addTimeInterval(2 * 60)
+        answers = [.allowOnce]
+        #expect(await patch() == .allowed)        // expired: asked again
+        #expect(asked.count == 6)
+    }
+
+    @Test func aScreenWindowDoesNotCoverPatchesAndAPatchWindowDoesNotCoverScreens() async {
+        let defaults = UserDefaults(suiteName: "DebugTraceApprovalTests-\(UUID().uuidString)")!
+        var answers: [DebugApprovalDecision] = [.allowForAWhile, .deny, .allowForAWhile, .deny]
+        let mode = DebugApproval.custom { _ in answers.removeFirst() }
+        let approvals = DebugApprovals(mode: mode, defaults: defaults, build: "abc1234")
+        func ask(_ purpose: DebugApprovalRequest.Purpose) async -> DebugApprovals.Answer {
+            await approvals.allowed("Agent", appName: "App", purpose: purpose, timeout: .seconds(1))
+        }
+        #expect(await ask(.screenCapture) == .allowed)   // screens: 15 minutes
+        #expect(await ask(.codePatching) == .declined)   // patching still asks
+        #expect(await ask(.codePatching) == .allowed)    // patching: 15 minutes
+        #expect(await ask(.screenCapture) == .allowed)   // the screen window is still open
+        #expect(await ask(.codePatching) == .allowed)
+        #expect(answers.count == 1)
+    }
+
+    @Test func patchesSentTogetherAreCoveredByOneFifteenMinuteAnswer() async {
+        let defaults = UserDefaults(suiteName: "DebugTraceApprovalTests-\(UUID().uuidString)")!
+        let count = Asked()
+        let mode = DebugApproval.custom { _ in
+            count.clients.append("asked")
+            try? await Task.sleep(for: .milliseconds(30))
+            return .allowForAWhile
+        }
+        let approvals = DebugApprovals(mode: mode, defaults: defaults, build: "abc1234")
+        async let first = approvals.allowed("Agent", appName: "App", purpose: .codePatching, timeout: .seconds(2))
+        async let second = approvals.allowed("Agent", appName: "App", purpose: .codePatching, timeout: .seconds(2))
+        #expect(await first == .allowed)
+        #expect(await second == .allowed)
+        #expect(count.clients.count == 1)
+    }
+
     @Test func theScreenEndpointsAreGatedAndNeverServedWithoutAnAllowance() async throws {
         let surface = DebugSurface()
         surface.register(.query("_screen", "what is on screen") { _ in ["ok": true] })

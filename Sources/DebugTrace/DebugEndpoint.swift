@@ -31,7 +31,7 @@ public struct DebugEndpoint: Sendable {
         /// Shows what is on screen: a screenshot of a window or of an immersive
         /// space's frame, or the text of it. Asked per call, or once for 15 minutes.
         case screenCapture
-        /// Loads code a client sent. Asked for every patch.
+        /// Loads code a client sent. Asked for every patch, or once for 15 minutes.
         case codePatching
     }
 

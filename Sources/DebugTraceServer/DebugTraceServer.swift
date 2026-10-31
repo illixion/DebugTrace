@@ -606,7 +606,7 @@ public final class DebugTraceServer {
         binding: configuration.binding, macOS: Self.isMacOS)
 
     /// Nil unless the person at the device has allowed what `name` does, when it is one of the
-    /// endpoints that need more than debug access: loading code (every patch) or capturing the screen.
+    /// endpoints that need more than debug access: loading code or capturing the screen (each asked every call, or once for 15 minutes).
     func gateSensitive(_ name: String, arguments: [String: JSONValue] = [:], for request: HTTPRequest) async -> DebugError? {
         // An endpoint declares what it needs; the built-ins are also named, so a registry that
         // replaced one with a plain stub is still gated.
@@ -640,7 +640,7 @@ public final class DebugTraceServer {
     nonisolated static func declinedHint(_ purpose: DebugApprovalRequest.Purpose) -> String {
         switch purpose {
         case .access: "relaunch the app to be asked again, and choose Allow"
-        case .codePatching: "the person declined this patch; nothing was applied. Ask them before sending it again: every patch asks"
+        case .codePatching: "the person declined this patch; nothing was applied. Ask them before sending it again: each patch asks unless they chose Allow for 15 Minutes"
         case .screenCapture: "the person declined this capture. Ask them before trying again: each capture asks unless they chose Allow for 15 Minutes"
         }
     }
@@ -648,7 +648,7 @@ public final class DebugTraceServer {
     nonisolated static func waitingHint(_ purpose: DebugApprovalRequest.Purpose) -> String {
         switch purpose {
         case .access: "accept the prompt in the app (it must be in the foreground), then retry"
-        case .codePatching: "ask the person to tap Allow on the device, then call inject again: an allowance covers one patch, so a prompt that was answered after this reply does not apply to the retry"
+        case .codePatching: "ask the person to tap Allow on the device (Allow for 15 Minutes stops it asking again), then call inject again: unless they chose that, an allowance covers one patch, so a prompt that was answered after this reply does not apply to the retry"
         case .screenCapture: "ask the person to tap Allow on the device (Allow for 15 Minutes stops it asking again), then retry"
         }
     }

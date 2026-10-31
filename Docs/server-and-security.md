@@ -91,10 +91,12 @@ text and locations are personal.
     an app's own UI; `.allowAll` is for tests. `debugtrace-mcp` calls itself "An agent on
     <host>" (`DEBUGTRACE_CLIENT_NAME` overrides), the appstore page "App Store page on <host>".
 - **Three questions, asked differently.** Debug access (above) is asked once per client, optionally
-  for the build. **Code changes** (`_inject`) are asked for every patch and never remembered
+  for the build. **Code changes** (`_inject`) are asked for every patch, with "Allow for 15 Minutes" as
+  the only way to skip asking again; never remembered for the build or across launches
   ([live-patching.md](live-patching.md)). **Screen capture** (`_screenshot`, `_screen`) is asked for
   every call, with "Allow for 15 Minutes" as the only way to skip asking again
-  ([inspecting-a-running-app.md](inspecting-a-running-app.md)). Each is its own `DebugApprovalRequest.Purpose`;
+  ([inspecting-a-running-app.md](inspecting-a-running-app.md)). The two 15-minute windows are separate:
+  a window for one covers nothing of the other. Each is its own `DebugApprovalRequest.Purpose`;
   allowing one says nothing about the others, and a decline of the latter two does not count toward the
   silence offer.
 - **Scripted captures on your own Mac:** `DEBUGTRACE_SCREEN_CAPTURE=allow` in the launch environment
