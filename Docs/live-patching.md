@@ -344,17 +344,42 @@ backend currently requires thin arm64 build products.
 
 An application can prepare a stable storage slot before its initial build and
 replace the value it contains through a patched boundary. For example, Apparition
-Lab's `Lab/EntryWorkflowState.swift` has a main-actor `Any` slot containing a
+Lab's `Lab/EntryWorkflowState.swift` has a `DebugPatchStateSlot` containing a
 `EntryWorkflowStateV1` value and a synchronous main-actor entry taking and returning
 `Int`. The slot and entry keep their original layouts and signatures. A patch adds
 `EntryWorkflowStateV2`, converts a V1 snapshot into a V2 candidate, validates and
-updates the candidate, then assigns it to the slot. Later calls cast to V2 and
+updates the candidate, then publishes it through the slot. Later calls read V2 and
 retain its added fields. A later patch can import V2 from the patch ledger and
 convert it into a separately named V3 with different fields.
 
-This is an explicit application migration using existing patch support. The
-runtime does not infer field mappings, find instances, rewrite heap objects or
-provide a migration transaction. Keep each generation's declaration unchanged.
+`DebugPatchStateSlot` is an opt-in main-actor class in the `DebugTrace` product.
+Declare it in the initial build. It owns the erased payload and exposes typed
+`read`, `update` and `migrate` operations; no public setter can bypass publication.
+For example, inside a synchronous patched boundary:
+
+```swift
+let value = try slot.migrate(from: "v1", as: StateV1.self, to: "v2",
+    transform: { StateV2(total: $0.total, history: []) },
+    validate: { candidate in
+        guard candidate.total >= 0 else {
+            throw DebugError(.invalidArgument, "invalid total", hint: "supply nonnegative state")
+        }
+    })
+```
+
+The slot checks both the generation name and exact declared Swift type. A name
+already committed in that slot cannot later denote a different Swift type.
+`read(generation:as:)` returns a value snapshot; `update(generation:as:transform:validate:)`
+keeps its type and generation; `migrate(from:as:to:transform:validate:)` requires a
+different generation name. Use `generation` to choose between an update and a
+migration. Each successful publication increments `revision` once, starting at
+zero. A generation/type mismatch, a thrown transform or failed validation leaves
+the payload, generation and revision intact. Reentrant slot access during either
+closure throws `DebugError` with a hint. Application validation errors are
+propagated unchanged. The API cannot enforce value semantics or undo side effects.
+
+Field mappings remain explicit application code. The runtime does not find
+instances or rewrite heap objects. Keep each generation's declaration unchanged.
 Keep the slot behind one owner and route every access through its boundary; typed
 instances must not escape into callbacks, tasks, views or other objects that would
 keep using a previous generation. Use scalar results or another unchanged external
@@ -363,7 +388,7 @@ interface. This pattern belongs outside a stateless optimized implementation gro
 The initial supported pattern is a single main-actor slot with value payloads:
 
 1. Serialize every read, migration and write on the main actor, without `await`.
-2. Read the current generation with checked casts. Refuse an unrecognized value
+2. Read the current generation with the slot's checked API. Refuse an unrecognized value
    without replacing it; never silently reset it or force-cast it to an old type.
 3. Construct a separate candidate using value data. Validate it before assigning
    it. Rejection leaves the slot's old value intact. A struct containing mutable
@@ -391,16 +416,18 @@ original entry refusing it. Relaunch also resets the in-memory slot; persistence
 across relaunch requires an application storage format and its own migrations.
 
 Verified on physical AVP through `apparition inject` on 2026-10-31: starting with
-V1 total `20`, a rejected candidate returned `-2` and kept V1 total `20`; V2 calls
-produced `22:1:migrated` then `25:2`; V3 imported the patch-defined V2 and produced
-`29:[2, 4]` then `30:[2, 4, 1]`. Restoring the original body returned `-1` while V3
-still held total `30`. All calls used the same running process. These observations
+V1 total `15` at revision `2`, a rejected candidate returned `-2` and kept both
+unchanged; V2 calls produced `17:1:migrated` then `20:2`; V3 imported the
+patch-defined V2 and produced `24:[2, 4]` at revision `5`. A subsequent validation
+failure after appending to the candidate's array kept total `24`, history `[2, 4]`
+and revision `5`. The next update produced `25:[2, 4, 1]` at revision `6`.
+Restoring the original body returned `-1` while V3 still held total `25` and
+revision `6`. All calls used the same running process. These observations
 cover this owned value-slot example, not arbitrary application state.
 
-Before extending this into a runtime facility, the next scope is an opt-in owned
-slot with a checked generation identity, candidate validation and explicit failure
-reporting. Multiple slots would need one publication owner and a combined commit;
-workers would need a proven quiescence or snapshot protocol. General class layout
+The slot API covers one owned value at a time. Multiple slots would need one
+publication owner and a combined commit; workers would need a proven quiescence
+or snapshot protocol. General class layout
 replacement, SwiftUI state/identity migration and automatic instance discovery
 remain separate work.
 
