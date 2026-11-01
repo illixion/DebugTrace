@@ -520,7 +520,14 @@ if argument("--backend") == "apparition" {
             continue
         }
         let replacement = "debugtrace_replacement_" + fileTag(sourceFile) + "_" + String(result.entries.count)
-        function.attributes = AttributeListSyntax(function.attributes.filter { $0.as(AttributeSyntax.self)?.attributeName.description != "_silgen_name" })
+        // A closed implementation graph is regenerated and audited with every root.
+        // Its replacement can inline its own helpers without retaining old code.
+        // Keep the original boundary unoptimized and all replacements non-inlineable;
+        // ordinary boundaries still need their original optimization restriction.
+        function.attributes = AttributeListSyntax(function.attributes.filter {
+            let name = $0.as(AttributeSyntax.self)?.attributeName.description
+            return name != "_silgen_name" && (implementation.names.isEmpty || name != "_optimize")
+        })
         let receiverModifiers = function.modifiers.filter { ["static", "mutating", "nonmutating"].contains($0.name.text) }
         function.modifiers = DeclModifierListSyntax([DeclModifierSyntax(name: .keyword(.public), trailingTrivia: .space)] + Array(receiverModifiers))
         function.name = .identifier(replacement)

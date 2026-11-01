@@ -35,6 +35,7 @@ class EntryBackendTests(unittest.TestCase):
         self.assertTrue(report['hasPatch'], report)
         self.assertEqual(report['entries'][0]['symbol'], 'debugtrace_entry_test')
         self.assertNotIn('_dynamicReplacement', source)
+        self.assertIn('@_optimize(none)', source)
         self.assertNotIn('@_silgen_name("debugtrace_entry_test")', source)
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)

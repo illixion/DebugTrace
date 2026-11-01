@@ -487,7 +487,12 @@ public func compute(_ value: Int, _ offset: Int) -> Int {
 
 Declare the namespace and entry functions before the initial build. Helpers retain
 the module's normal optimization, including inlining and constant specialization
-inside the group. Editing a helper causes **every entry in that file** to be
+inside the group. Generated replacement entries also use the module's normal
+optimization: they may inline their newly compiled helpers because the entire
+closed graph is regenerated and audited together. They retain `@inline(never)`;
+the original built entries still require `@_optimize(none)`. Ordinary boundaries
+outside closed groups retain that restriction in their replacements too.
+Editing a helper causes **every entry in that file** to be
 regenerated, including entries whose bodies did not change. All helper code is
 compiled into the new patch module, so new entry calls use that generation instead
 of the old optimized helpers. Private helper signatures and helper additions/removals
@@ -625,3 +630,37 @@ the unchanged `Caller.swift`; changing the leaf signature and its caller yielded
 `73/173`; restoration returned `31/131`. An outside entry trying to call the
 helper and a module-qualified snippet trying to bypass the roots were both
 refused. The independent outside entry kept returning `11` throughout.
+
+### Measuring execution cost
+
+The native backend removes implicit-dynamic instrumentation from the build; it
+still has a fixed cost at explicit boundaries. Original boundaries are deliberately
+unoptimized, and a patched entry adds an indirect jump into the loaded dylib.
+Place the computational loop **inside an optimized implementation helper** and
+cross the boundary once per batch. Calling a scalar boundary for every arithmetic
+operation magnifies call overhead and lost inlining.
+
+An interleaved Vision Pro Lab measurement on 2026-11-01 compared an optimized,
+non-inlined reference with a patched multi-file domain in the same process.
+Both computed the recurrence `x = (x * 3 + 1 + i) % 16777213`, starting at 1,
+then added the same offset. Inputs varied per call; all checksums matched.
+Ten trials alternated variant order, discarding the first trial. Medians were:
+
+| Work per call | Calls per trial | Optimized reference | Patched domain | Difference |
+| --- | ---: | ---: | ---: | ---: |
+| 1–4 recurrence steps | 5,000,000 | 9.446 ms | 9.693 ms | +2.6% |
+| 1,000–1,003 recurrence steps | 30,000 | 97.814 ms | 97.821 ms | +0.007% |
+
+The heavier result is indistinguishable at this measurement's precision; it is
+evidence for amortizing boundary costs, not an application-wide guarantee.
+Before optimizing closed-group replacement entries, the same test measured
+about +23% for tiny calls and +0.15% for the heavier calls. Disassembly confirmed
+that the revised replacement inlines the helper loop into its entry.
+
+An earlier sequential test of 50 million multiply/add boundary calls reported
+about +27% after patching. Both sides already used the Apparition backend, and
+the runs drifted substantially. That number does **not** measure the old dynamic
+backend's 25–35% application slowdown or establish that it remains in the native
+backend. A full comparison still needs matched normal, dynamic and native app
+builds with a representative CPU-bound workload; a GPU-bound Oneiros scene does
+not establish that result.

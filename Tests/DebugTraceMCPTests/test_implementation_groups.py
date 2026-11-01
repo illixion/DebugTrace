@@ -47,6 +47,8 @@ class ImplementationGroupTests(unittest.TestCase):
             self.assertEqual(len(report['entries']), 2)
             self.assertEqual(report['recompiled'], ['first(_:_:)', 'second(_:_:)'])
             self.assertIn('private enum DebugTraceImplementationMath', patch)
+            self.assertNotIn('@_optimize(none)', patch)
+            self.assertIn('@inline(never)', patch)
             (base/'Group.swift').write_text(GROUP)
             flags = ['-O', '-enable-testing', '-Xfrontend', '-enable-private-imports']
             subprocess.run(['xcrun', 'swiftc', *flags, '-emit-library', '-emit-module', '-module-name', 'GroupHost',
@@ -59,7 +61,7 @@ class ImplementationGroupTests(unittest.TestCase):
                 str(base/'Patch.swift'), '-o', str(base/'Optimized.sil')], check=True, capture_output=True)
             optimized = (base/'Optimized.sil').read_text()
             self.assertNotRegex(optimized, r'function_ref\s+@[^\s:]*4leaf')
-            self.assertIn('6caller', optimized)
+            self.assertNotRegex(optimized, r'function_ref\s+@[^\s:]*6caller')
 
             patch += '\n@_cdecl("group_test_result")\npublic func result(_ x: Int) -> Int { ' + report['entries'][0]['replacement'] + '(x, 0) }\n'
             (base/'Patch.swift').write_text(patch)
