@@ -98,7 +98,7 @@ private final class ImplementationUses: SyntaxVisitor {
     }
 }
 
-func implementationPlan(old: Index, new: Index, source: String) -> ImplementationPlan {
+func implementationPlan(old: Index, new: Index, source: String, domain: Bool = false) -> ImplementationPlan {
     var plan = ImplementationPlan()
     let prefix = "DebugTraceImplementation"
     plan.names = Set(old.types.keys.filter { $0.hasPrefix(prefix) && old.parents[$0] == "" })
@@ -117,11 +117,11 @@ func implementationPlan(old: Index, new: Index, source: String) -> Implementatio
     for name in plan.names.sorted() {
         guard let before = old.types[name]?.as(EnumDeclSyntax.self), let now = new.types[name]?.as(EnumDeclSyntax.self),
               old.parents[name] == "", new.parents[name] == "",
-              before.modifiers.contains(where: { $0.name.text == "private" }),
-              now.modifiers.contains(where: { $0.name.text == "private" }),
+              (domain ? before.modifiers.allSatisfy({ $0.name.text == "internal" }) : before.modifiers.contains(where: { $0.name.text == "private" })),
+              (domain ? now.modifiers.allSatisfy({ $0.name.text == "internal" }) : now.modifiers.contains(where: { $0.name.text == "private" })),
               now.genericParameterClause == nil, now.genericWhereClause == nil,
               now.inheritanceClause == nil, now.attributes.isEmpty else {
-            refuse(name, "implementation groups must be private non-generic enums declared in the original build"); continue
+            refuse(name, domain ? "multi-file domains require internal non-generic implementation enums declared in the original build" : "implementation groups must be private non-generic enums declared in the original build"); continue
         }
         // The namespace itself cannot change visibility or inherit an externally visible contract.
         if header(of: Syntax(before)) != header(of: Syntax(now)) {
@@ -144,7 +144,13 @@ func implementationPlan(old: Index, new: Index, source: String) -> Implementatio
             helpers.insert(function.name.text)
         }
         plan.changed = plan.changed || tokens(before) != tokens(now)
-        plan.declarations += now.description + "\n"
+        var emitted = now
+        if domain {
+            // Hide the regenerated helpers even from later patch imports. The
+            // original internal namespaces receive a whole-module incoming-use audit.
+            emitted.modifiers = DeclModifierListSyntax([DeclModifierSyntax(name: .keyword(.private), trailingTrivia: .space)])
+        }
+        plan.declarations += emitted.description + "\n"
     }
     for item in tree.statements {
         if item.item.is(ImportDeclSyntax.self) { continue }

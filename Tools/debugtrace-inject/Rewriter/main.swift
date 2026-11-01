@@ -381,6 +381,48 @@ func argument(_ name: String) -> String? {
     return CommandLine.arguments[at + 1]
 }
 
+if let target = argument("--imports-target"), let path = argument("--new") {
+    final class Imports: SyntaxVisitor {
+        let target: String
+        var privileged = false
+        init(_ target: String) { self.target = target; super.init(viewMode: .sourceAccurate) }
+        override func visit(_ node: ImportDeclSyntax) -> SyntaxVisitorContinueKind {
+            if node.path.first?.name.text == target,
+               node.attributes.contains(where: { item in
+                   guard let attr = item.as(AttributeSyntax.self) else { return false }
+                   return ["testable", "_private"].contains(attr.attributeName.trimmedDescription)
+               }) { privileged = true }
+            return .skipChildren
+        }
+    }
+    let imports = Imports(target)
+    // Inspect every conditional branch, including currently inactive imports.
+    imports.walk(Parser.parse(source: try String(contentsOfFile: path, encoding: .utf8)))
+    print("{\"privileged\":\(imports.privileged)}")
+    exit(0)
+}
+
+if let names = argument("--domain-references"), let path = argument("--new") {
+    final class References: SyntaxVisitor {
+        let names: Set<String>
+        var found = false
+        init(_ names: Set<String>) { self.names = names; super.init(viewMode: .sourceAccurate) }
+        override func visit(_ node: DeclReferenceExprSyntax) -> SyntaxVisitorContinueKind {
+            found = found || names.contains(node.baseName.text); return .visitChildren
+        }
+        override func visit(_ node: IdentifierTypeSyntax) -> SyntaxVisitorContinueKind {
+            found = found || names.contains(node.name.text); return .visitChildren
+        }
+        override func visit(_ node: MemberTypeSyntax) -> SyntaxVisitorContinueKind {
+            found = found || names.contains(node.name.text); return .visitChildren
+        }
+    }
+    let references = References(Set(names.split(separator: ",").map(String.init)))
+    references.walk(Parser.parse(source: try String(contentsOfFile: path, encoding: .utf8)))
+    print("{\"referenced\":\(references.found)}")
+    exit(0)
+}
+
 guard let oldPath = argument("--old"), let newPath = argument("--new"), let module = argument("--module"),
       let sourceFile = argument("--source-file"), let outPath = argument("--out") else {
     FileHandle.standardError.write(Data("usage: debugtrace-rewrite --old F --new F --module M --source-file NAME --out F\n".utf8))
@@ -418,15 +460,18 @@ let new = index(newSource)
 // boundaries are eligible: all other code retains the build's optimization settings.
 if argument("--backend") == "apparition" {
     var result = Report()
-    var source = "@_private(sourceFile: \"\(sourceFile)\") import \(module)\n"
-    for name in earlier.privateImports ?? [] { source += "@_private(sourceFile: \"\(sourceFile)\") import \(name)\n" }
-    for name in earlier.testableImports ?? [] { source += "@testable import \(name)\n" }
+    let domain = argument("--implementation-domain") == "yes"
+    var source = domain ? "" : "@_private(sourceFile: \"\(sourceFile)\") import \(module)\n"
+    if !domain {
+        for name in earlier.privateImports ?? [] { source += "@_private(sourceFile: \"\(sourceFile)\") import \(name)\n" }
+        for name in earlier.testableImports ?? [] { source += "@testable import \(name)\n" }
+    }
     source += parsed(newSource).statements.compactMap { $0.item.as(ImportDeclSyntax.self)?.description }.joined(separator: "\n")
-    let implementation = implementationPlan(old: old, new: new, source: newSource)
+    let implementation = implementationPlan(old: old, new: new, source: newSource, domain: domain)
     result.unpatchable += implementation.problems
-    result.unpatchable += implementationPlan(old: old, new: old, source: oldSource).problems
+    result.unpatchable += implementationPlan(old: old, new: old, source: oldSource, domain: domain).problems
     result.implementationGroups = implementation.names.sorted()
-    let recompileImplementation = implementation.changed || (argument("--implementation-audit") == "yes" && !implementation.names.isEmpty)
+    let recompileImplementation = implementation.changed || ((domain || argument("--implementation-audit") == "yes") && !implementation.names.isEmpty)
     func inImplementation(_ id: String) -> Bool {
         implementation.names.contains { id == $0 || id.hasPrefix($0 + ".") || id.hasPrefix($0 + " ") }
     }

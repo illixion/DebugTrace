@@ -517,9 +517,111 @@ pass, since an old external operation could have retained a callback. No compile
 remark can override this check. Separate files in the same patch may still use the
 ordinary boundary backend; only group files receive this additional audit.
 
+The closed audit refuses existential, dynamic and key-path dispatch. These can
+invoke an external getter or callback without a direct `function_ref`; a typed
+local must not bypass symbol ownership checks. A private single-file group can
+retain concrete protocol witnesses emitted by the compiler for scalar operations.
+
 Entry size/prologue checks still apply: the original entry needs at least 16 bytes,
 and cannot make a call inside the overwritten prologue. A very small forwarding
 wrapper can fail that check. Publication remains one debugger-coordinated entry
 transaction, with signed code and the existing device approval. This feature does
 not support arbitrary optimized functions, cross-module caller replacement, class
 layout changes or automatic state migration.
+
+### Covering optimized callers across source files
+
+An opt-in **implementation domain** extends the closed helper graph across files
+in the app module. Put its sources directly in a directory whose name starts with
+`DebugTraceImplementation` followed by letters, digits or underscores, for example:
+
+```text
+Sources/DebugTraceImplementationMath/
+  Leaf.swift       // internal enum DebugTraceImplementationLeaf
+  Caller.swift     // internal enum DebugTraceImplementationCaller
+  Entries.swift    // public, explicit native entry boundaries
+```
+
+Use implicit or explicit `internal` visibility on these namespace enums. They
+otherwise follow the private implementation group's scalar/String restrictions.
+The namespaces and entries must exist in the initial build. Helpers can call
+helpers in other files **within the same domain**. Keep the domain's namespaces,
+aliases, extensions and references inside that directory; all application callers
+use its public entries. New files and new entry roots require rebuilding.
+
+Editing any member file automatically includes **every captured Swift file in
+that domain**, even with `--file Leaf.swift`. This includes edits in peer files;
+the directory is one compilation and publication unit. Every root is regenerated
+and redirected together, so optimized cross-file inlining and constant
+specializations inside the domain belong to the new patch generation. Generated
+helpers are private to their patch source. Several independent domains can share
+a transaction, up to the existing 64-entry limit. A domain is never split across
+transactions.
+
+This coverage comes from inspecting the complete captured app module, rather than
+assuming optimizer remarks contain all edges. Before signing, the driver:
+
+1. Validates the domain declarations and expressions and requires every captured
+   source input, including generated Swift, and the captured compiler driver and
+   frontend fingerprints. Rebuild older captures with current tools before using
+   a domain. The captured build products, SDK and compiler inputs must remain
+   unchanged.
+2. Compiles whole-module raw SIL for the original build, current live sources and
+   candidate sources. Original build inspection prevents a source edit from
+   hiding a caller already optimized into the binary. Unselected files use their
+   captured live sources, so unrelated edits on disk are not included.
+3. Checks resolved incoming uses and outgoing dependencies. Domain bodies may
+   reference their own helpers and Swift; external operators, state, callbacks,
+   helper metatypes and callers outside the domain are refused. It compares
+   helper declarations against an isolated domain compile, and rejects external
+   namespace references, aliases, extensions and conformances.
+4. Checks other captured modules for `@testable` or `@_private` imports of the app
+   module. It audits both generated patch generations with the existing raw-SIL
+   symbol ownership check before producing a dylib.
+
+These checks also run when patching an unrelated entry in an app containing a
+domain, so later patches cannot introduce a caller that bypasses it. A `run`
+snippet receives an additional SIL check: call the domain's stable entries;
+direct helper or helper-metatype access is refused. Conditional branches outside
+the domain are inspected conservatively for namespace references and privileged
+imports, even if currently inactive. Domain edits use frozen source snapshots for
+rewriting, coverage, compilation and the live-source ledger; edits made while
+waiting for approval remain pending for the next injection.
+
+The CLI/MCP result reports `domainCoverage` with the namespaces, inspected
+generations and `recompiledSources`. This is scoped evidence for the captured app
+module and snippet. `callers.json` remains an incomplete diagnostic graph; this
+feature does not authorize arbitrary optimized functions, generic helper graphs,
+cross-module helper callers, escaping work or dynamic symbol lookup/unsafe entry
+aliasing. Manual runtime loading or code changes outside this pipeline invalidate
+its coverage assumptions. Active calls may still finish their old stateless
+generation. State migration remains a separate application operation.
+
+App-module macro expansions are currently refused: recompiling their source does
+not establish what a plugin emitted during the original build. Private single-file
+groups remain available in apps using macros. This includes SwiftUI `@State` on
+toolchains that implement it as attached macros; the lab stores its `State`
+dynamic properties explicitly to keep its app module eligible. Supporting these apps with whole-module
+coverage requires retaining the compiler's actual expanded build inputs or a
+dependency record from that same compilation, rather than rerunning plugins.
+
+Domains require direct lowered calls throughout their helper and entry bodies.
+Some otherwise scalar operators (for example wrapping integer multiplication on
+visionOS) lower through a protocol witness and are refused in a domain. Use
+checked scalar operations there, or keep that implementation in a private
+single-file group, whose audit permits concrete compiler-emitted witnesses while
+still refusing existential and dynamic dispatch.
+
+Whole-module audits add compilation cost proportional to the app module. They
+can refuse an app whose complete source inputs cannot be recompiled with captured
+flags. Existing private single-file groups remain available without this broader
+coverage audit. Apparition's `scripts/test-entry-domain.py` reproduces the
+cross-file leaf change, helper signature change, outside-caller/snippet refusals
+and restoration on a fresh AVP lab launch.
+
+Verified on physical AVP on 2026-11-01 through the native CLI, in one process:
+selecting only `Leaf.swift` changed both entries from `31/131` to `71/171` through
+the unchanged `Caller.swift`; changing the leaf signature and its caller yielded
+`73/173`; restoration returned `31/131`. An outside entry trying to call the
+helper and a module-qualified snippet trying to bypass the roots were both
+refused. The independent outside entry kept returning `11` throughout.

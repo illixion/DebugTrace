@@ -750,6 +750,8 @@ def commit_plan(session, directory, plan):
     command = ["commit", "--dir", directory, *sum((["--file", f] for f in plan.get("commit") or []), [])]
     if plan.get("record"):
         command += ["--record", plan["record"]]
+    if plan.get("sourceSnapshots"):
+        command += ["--sources", plan['sourceSnapshots']]
     run_inject_tool(session, *command)
 
 
@@ -860,6 +862,8 @@ def inject_session(arguments, session, directory):
     if plan.get("commit") or plan.get("record"):
         commit_plan(session, directory, plan)
     summary = {"ok": True, "applied": loaded}
+    if plan.get("domainCoverage"):
+        summary["domainCoverage"] = plan["domainCoverage"]
     for relative, report in (plan.get("files") or {}).items():
         summary.setdefault("patched", []).extend(f"{relative}: {name}" for name in report.get("patched", []))
         if report.get("added"):

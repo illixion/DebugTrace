@@ -206,3 +206,16 @@ public func render(_ text: String, _ suffix: String) -> String { DebugTraceImple
             audit_sil('', 'FreshGroup', ['debugtrace_replacement_entry'])
         with self.assertRaises(ValueError):
             audit_sil('sil_stage raw\n', 'FreshGroup', ['debugtrace_replacement_entry'])
+
+    def test_closed_audit_rejects_protocol_dispatch_hidden_in_a_typed_local(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base/'Foreign.swift').write_text('public protocol ForeignNumber { var number: Int { get } }; extension Int: ForeignNumber { public var number: Int { self } }')
+            subprocess.run(['xcrun', 'swiftc', '-emit-module', '-module-name', 'Foreign', str(base/'Foreign.swift'),
+                '-emit-module-path', str(base/'Foreign.swiftmodule')], check=True, capture_output=True)
+            (base/'Group.swift').write_text('import Foreign\n@_silgen_name("entry")\npublic func entry(_ value: Int) -> Int { let boxed: any ForeignNumber = value; return boxed.number }')
+            compiled = subprocess.run(['xcrun', 'swiftc', '-emit-silgen', '-I', folder, '-module-name', 'FreshGroup',
+                str(base/'Group.swift')], check=True, capture_output=True, text=True)
+            self.assertIn('witness_method', compiled.stdout)
+            with self.assertRaisesRegex(ValueError, 'direct dispatch'):
+                audit_sil(compiled.stdout, 'FreshGroup', ['entry'])

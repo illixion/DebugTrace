@@ -46,6 +46,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
 from entry_backend import product_entries
 from implementation_audit import audit_sil
+from implementation_domains import domain_directory, incoming_uses
 from caller_dependencies import capture_records, affected_callers, caller_closure, stage_records
 REWRITER_DIR = os.path.join(HERE, "Rewriter")
 REWRITER_SOURCES = [os.path.join(REWRITER_DIR, name) for name in ("main.swift", "BuildConfig.swift", "ImplementationGroup.swift")]
@@ -136,6 +137,18 @@ def snapshot(root, files, destination):
         shutil.copyfile(path, target)
 
 
+def compiler_identity():
+    compiler = subprocess.run(['xcrun', '--find', 'swiftc'], capture_output=True, text=True, check=True).stdout.strip()
+    digest = hashlib.sha256()
+    for path in (compiler, os.path.join(os.path.dirname(compiler), 'swift-frontend')):
+        path = os.path.realpath(path)
+        digest.update(path.encode())
+        with open(path, 'rb') as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def command_capture(options):
     with open(options.log, errors="replace") as handle:
         commands = compile_commands(handle.read())
@@ -162,6 +175,8 @@ def command_capture(options):
     # the arguments an earlier build recorded, which may be from a build with
     # another scope, so its arguments alone can't say.
     state["backend"] = options.backend
+    if options.backend == 'apparition' and state['appModule'] in {module for module, _, _, _ in commands}:
+        state['coverageCompiler'] = compiler_identity()
     if options.backend == "apparition":
         try:
             state["entries"] = product_entries(options.products)
@@ -173,8 +188,8 @@ def command_capture(options):
     for sub in ("build", "live"):
         shutil.rmtree(os.path.join(out, sub), ignore_errors=True)
     clear_ledger(out)
-    every = sorted({p for m in state["modules"].values() for p in m["files"]
-                    if os.path.isfile(p) and "/DerivedSources/" not in p and "/DerivedData/" not in p})
+    # Coverage audits need the complete source inputs, including generated Swift.
+    every = sorted({p for m in state["modules"].values() for p in m["files"] if os.path.isfile(p)})
     snapshot(options.root, every, os.path.join(out, "build"))
     snapshot(options.root, every, os.path.join(out, "live"))
     records_directory = getattr(options, "optimization_records", None)
@@ -405,7 +420,7 @@ def earlier_for(ledger, module, basename, app_module, this_call):
             "defined": sorted({i for p in mine for i in p["files"][basename]})}
 
 
-def compile_patch(state, module, sources, label, work, module_name=None, emit_module=None, search=(), emit_sil=False):
+def compile_patch(state, module, sources, label, work, module_name=None, emit_module=None, search=(), emit_sil=False, forbid_macros=False):
     """Compiles a patch dylib. `emit_module`: a directory to write its .swiftmodule to, so later patches can
     import it; `search`: where earlier patches' modules are; `emit_sil`: SILGen output instead of a dylib (the
     opaque-type check)."""
@@ -423,6 +438,10 @@ def compile_patch(state, module, sources, label, work, module_name=None, emit_mo
                + (["-emit-module", "-emit-module-path", os.path.join(emit_module, f"{module_name}.swiftmodule")]
                   if emit_module and not emit_sil else [])
                + sources + ([] if emit_sil else ["-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup"]))
+    if emit_sil and len(sources) > 1:
+        command += ["-whole-module-optimization"]
+    if forbid_macros:
+        command += ['-Xfrontend', '-dump-macro-expansions']
     return command, dylib, record.get("cwd") or None
 
 
@@ -431,6 +450,9 @@ def run_compile(module, compiled):
     process, dylib, started = compiled
     stdout, stderr = process.communicate()
     result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+    if getattr(process, '_debugtrace_forbid_macros', False) and re.search(r'^@__swiftmacro_', stderr, re.M):
+        raise Failure('implementation domain coverage cannot reproduce macro-generated callers',
+                      'use private single-file groups or an app module without macro expansions; no patch was applied', rebuildNeeded=True)
     if result.returncode != 0:
         errors = [l for l in result.stderr.splitlines() if "error:" in l or l.lstrip().startswith(("|", "`"))][:40]
         hint = "fix the error in the source file, then inject again"
@@ -449,6 +471,7 @@ def run_compile(module, compiled):
 def start_compile(state, module, sources, label, work, **options):
     command, dylib, cwd = compile_patch(state, module, sources, label, work, **options)
     process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
+    process._debugtrace_forbid_macros = options.get('forbid_macros', False)
     return process, dylib, time.monotonic()
 
 
@@ -582,6 +605,92 @@ def refusal_hint(problems, named):
     return hint
 
 
+def domain_members(state):
+    groups = {}
+    for module, record in state["modules"].items():
+        # Incremental captures can retain records from another app/scheme. Its
+        # domains do not belong to the currently launched executable's module.
+        if module != state['appModule']:
+            continue
+        for path in record["files"]:
+            directory = domain_directory(path)
+            if directory:
+                groups.setdefault((module, directory), set()).add(path)
+    return {key: sorted(paths) for key, paths in groups.items()}
+
+
+def domain_coverage(state, directory, changed, work, tool, config, frozen):
+    """Prove every app-module caller is inside the domain before trusting closure.
+
+    Inspect build, live and candidate source generations: checking only the most
+    recent source could hide an optimized copy that was compiled into the app.
+    """
+    groups = domain_members(state)
+    if not groups:
+        return [], 0
+    if state.get('coverageCompiler') != compiler_identity():
+        raise Failure('implementation domain coverage does not match the captured compiler',
+                      'rebuild the app with current tools and this Xcode toolchain; no patch was applied', rebuildNeeded=True)
+    module = state["appModule"]
+    namespaces, entries, milliseconds = set(), set(), 0
+    for generation in ("build", "live", "candidate"):
+        def source_path(path):
+            return frozen[path] if generation == "candidate" and path in changed else os.path.join(directory, "build" if generation == "build" else "live", path.lstrip("/"))
+        # No client may bypass internal visibility using privileged imports.
+        for owner, record in state["modules"].items():
+            sources = [source_path(path) for path in record["files"]]
+            if not all(os.path.isfile(path) for path in sources):
+                raise Failure("domain coverage is missing captured source inputs", "rebuild with current tools to capture generated sources too; no patch was applied", rebuildNeeded=True)
+            if owner == module:
+                continue
+            combined = os.path.join(work, f"{owner}-{generation}-imports.swift")
+            with open(combined, "wb") as handle:
+                handle.write(b"\n".join(read(path) for path in sources))
+            check = subprocess.run([tool, "--imports-target", module, "--new", combined], capture_output=True, text=True)
+            if check.returncode or json.loads(check.stdout).get("privileged"):
+                raise Failure("another captured module can access implementation helpers through a privileged import", "remove @testable/@_private imports of the app module and rebuild; no patch was applied", rebuildNeeded=True, module=owner)
+        aggregate = os.path.join(work, f"domain-{generation}.swift")
+        with open(aggregate, "wb") as handle:
+            handle.write(b"\n".join(read(source_path(path)) for paths in groups.values() for path in paths))
+        check = subprocess.run([tool, "--old", aggregate, "--new", aggregate, "--out", aggregate + ".patch.swift",
+            "--module", module, "--source-file", "Domain.swift", "--config", config,
+            "--backend", "apparition", "--implementation-domain", "yes"], capture_output=True, text=True)
+        if check.returncode:
+            raise Failure("implementation domain sources could not be inspected", "fix the source or rebuild; no patch was applied", rebuildNeeded=True)
+        report = json.loads(check.stdout)
+        if report['unpatchable'] or not report['implementationGroups'] or not report['entries']:
+            raise Failure("implementation domain declarations are not closed scalar helper graphs", "use internal implementation enums and explicit entry boundaries only; no patch was applied", rebuildNeeded=True, because=report['unpatchable'])
+        names = set(report['implementationGroups'])
+        roots = {entry['symbol'] for entry in report['entries']}
+        if generation != "build" and (names != namespaces or roots != entries):
+            raise Failure("implementation domain namespaces or entry boundaries changed", "keep the built domain names and entry signatures; rebuild for new roots", rebuildNeeded=True)
+        namespaces, entries = names, roots
+        # Extensions and aliases can otherwise give an out-of-domain declaration
+        # the same nominal owner as an allowed helper. Ban source-level mentions
+        # outside the domain as well as auditing the compiler's resolved uses.
+        outside = [source_path(path) for path in state['modules'][module]['files'] if not domain_directory(path)]
+        outside_file = os.path.join(work, f'domain-{generation}-outside.swift')
+        with open(outside_file, 'wb') as handle:
+            handle.write(b'\n'.join(read(path) for path in outside))
+        check = subprocess.run([tool, '--domain-references', ','.join(sorted(names)), '--new', outside_file], capture_output=True, text=True)
+        if check.returncode or json.loads(check.stdout).get('referenced'):
+            raise Failure(f'the {generation} app module has callers or declarations outside its implementation domain',
+                          'keep namespace references, aliases and extensions inside the domain; no patch was applied',
+                          rebuildNeeded=True, outsideCallers=[{'caller': 'out-of-domain source declaration or expression'}])
+        sources = [source_path(path) for path in state["modules"][module]["files"]]
+        sil, ms = compile_now(state, module, sources, f"domain-{generation}-coverage", work, module_name=module, emit_sil=True, forbid_macros=True)
+        milliseconds += ms
+        declared_sil, ms = compile_now(state, module, [aggregate], f'domain-{generation}-declarations', work, module_name=module, emit_sil=True, forbid_macros=True)
+        milliseconds += ms
+        try:
+            rejected = incoming_uses(read(sil).decode("utf-8"), module, names, roots, declarations=read(declared_sil).decode('utf-8'))
+        except ValueError as error:
+            raise Failure(str(error), "rebuild instead; complete domain coverage could not be established", rebuildNeeded=True)
+        if rejected:
+            raise Failure(f"the {generation} app module has callers, escaping uses or external dependencies outside its implementation domain", "keep the domain closed behind explicit entries, or rebuild; no patch was applied", rebuildNeeded=True, outsideCallers=rejected[:20])
+    return sorted(namespaces), milliseconds
+
+
 def command_patch(options):
     state = load_state(options.dir)
     root = state["root"]
@@ -619,29 +728,60 @@ def command_patch(options):
 
     if backend == "apparition" and len({where[p] for p in changed}) > 1:
         raise Failure("entry transactions currently support one module per call", "pass files from a single module; no patch was applied")
+    if backend == 'apparition' and any(domain_directory(path) and where[path] != state['appModule'] for path in changed):
+        raise Failure('multi-file implementation domains currently require the app module',
+                      'keep package code in private single-file groups or rebuild; no patch was applied', rebuildNeeded=True)
     work = tempfile.mkdtemp(prefix="debugtrace-inject-")
     tool = rewriter()
+    domains = domain_members(state) if backend == "apparition" else {}
+    selected_domains = {key: paths for key, paths in domains.items() if set(paths) & set(changed)}
+    for paths in selected_domains.values():
+        changed = sorted(set(changed) | set(paths))
+    domain_units = {paths[0]: paths for paths in selected_domains.values()}
+    domain_children = {path for paths in selected_domains.values() for path in paths[1:]}
+    # Freeze what the audit and compiler will see. After device approval, commit
+    # these exact bytes to live/, even if the editor has moved on meanwhile.
+    frozen = {}
+    snapshots_file = None
+    if domains:
+        for path in changed:
+            if not os.path.isfile(path):
+                raise Failure('implementation-domain inputs are missing', 'restore the captured sources or rebuild; no patch was applied', rebuildNeeded=True)
+            target = os.path.join(work, 'candidate', path.lstrip('/'))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            shutil.copyfile(path, target)
+            frozen[path] = target
+        snapshots_file = os.path.join(work, 'source-snapshots.json')
+        with open(snapshots_file, 'w') as handle:
+            json.dump(frozen, handle)
     ledger = load_ledger(options.dir)
     app_module = state.get("appModule")
     patches_dir = os.path.join(options.dir, "patches")
     modules_dir = os.path.join(work, "modules")
     os.makedirs(modules_dir)
     reports, per_module, problems, checks = {}, {}, [], {}
+    domain_labels = {}
     group_sources = {}
     names, record = {}, []
     compiler = None
     started = time.monotonic()
     # Packages before the app module: an app patch may use what a package patch in this same call adds.
     for path in sorted(changed, key=lambda p: (where[p] == app_module, where[p], p)):
+        if path in domain_children:
+            continue
         module = where[path]
         if module not in names:
             names[module] = next_patch_name(options.dir, ledger, module)
         basename = os.path.basename(path)
+        output_basename = ('DebugTraceDomain_' + hashlib.sha256(os.path.dirname(path).encode()).hexdigest()[:16] + '.swift'
+                           if path in domain_units else basename)
         patch_dir = os.path.join(work, names[module])
         os.makedirs(patch_dir, exist_ok=True)
         # Named as the source file: a later patch opens this one's private declarations by that name.
-        patch_file = os.path.join(patch_dir, basename)
-        check_file = os.path.join(work, names[module] + "-check", basename)
+        patch_file = os.path.join(patch_dir, output_basename)
+        if path in domain_units:
+            domain_labels[patch_file] = os.path.basename(os.path.dirname(path)) + f' ({len(domain_units[path])} sources)'
+        check_file = os.path.join(work, names[module] + "-check", output_basename)
         os.makedirs(os.path.dirname(check_file), exist_ok=True)
         config_file = os.path.join(work, f"{module}.build.json")
         if not os.path.exists(config_file):
@@ -653,9 +793,18 @@ def command_patch(options):
         earlier_file = os.path.join(work, f"{names[module]}-{basename}.earlier.json")
         with open(earlier_file, "w") as handle:
             json.dump(earlier, handle)
-        run = subprocess.run([tool, "--old", os.path.join(live, path.lstrip("/")), "--new", path, "--module", module,
-                              "--source-file", basename, "--out", patch_file, "--check-out", check_file,
+        old_path, new_path = os.path.join(live, path.lstrip("/")), frozen.get(path, path)
+        if path in domain_units:
+            old_path, new_path = os.path.join(work, basename + ".prior.swift"), os.path.join(work, basename + ".candidate.swift")
+            for target, inputs in ((old_path, [os.path.join(live, p.lstrip("/")) for p in domain_units[path]]), (new_path, [frozen[p] for p in domain_units[path]])):
+                if not all(os.path.isfile(p) for p in inputs):
+                    raise Failure("implementation domain source is missing", "restore the captured domain files or rebuild; no patch was applied", rebuildNeeded=True)
+                with open(target, "wb") as handle:
+                    handle.write(b"\n".join(read(p) for p in inputs))
+        run = subprocess.run([tool, "--old", old_path, "--new", new_path, "--module", module,
+                              "--source-file", output_basename, "--out", patch_file, "--check-out", check_file,
                               "--config", config_file, "--earlier", earlier_file, "--patch-name", names[module], "--backend", backend]
+                             + (["--implementation-domain", "yes"] if path in domain_units else [])
                              + (["--built", os.path.join(built, path.lstrip("/"))]
                                 if os.path.isfile(os.path.join(built, path.lstrip("/"))) else []),
                              capture_output=True, text=True)
@@ -664,6 +813,12 @@ def command_patch(options):
                           detail=run.stderr[-400:])
         report = json.loads(run.stdout)
         reports[os.path.relpath(path, root) if path.startswith(root) else path] = report
+        if path in domain_units:
+            report['domainSources'] = domain_units[path]
+            for child in domain_units[path][1:]:
+                reports[os.path.relpath(child, root) if child.startswith(root) else child] = {
+                    'hasPatch': report['hasPatch'], 'defines': [], 'entries': [], 'patched': [], 'added': [],
+                    'unpatchable': [], 'includedInDomain': path}
         problems += [{"file": basename, **p} for p in report["unpatchable"]]
         if report["hasPatch"]:
             per_module.setdefault(module, []).append(patch_file)
@@ -671,7 +826,7 @@ def command_patch(options):
                 # Validate the prior generation too: source-level closure alone cannot
                 # detect an imported operator with an escaping @autoclosure.
                 before_command = list(run.args)
-                before_command[before_command.index("--new") + 1] = os.path.join(live, path.lstrip("/"))
+                before_command[before_command.index("--new") + 1] = old_path
                 before_command[before_command.index("--out") + 1] = check_file
                 before_command += ["--implementation-audit", "yes"]
                 prepared = subprocess.run(before_command, capture_output=True, text=True)
@@ -685,8 +840,16 @@ def command_patch(options):
                       rebuildNeeded=True, because=problems, files=reports)
 
     dylibs, timings = [], {"rewriteMs": round((time.monotonic() - started) * 1000), "compileMs": 0}
+    coverage_names = []
+    if domains:
+        compiler = compiler or compiler_version()
+        config = os.path.join(work, "domain-coverage.build.json")
+        with open(config, "w") as handle:
+            json.dump(build_configuration(state["modules"][app_module], compiler), handle)
+        coverage_names, ms = domain_coverage(state, options.dir, set(changed), work, tool, config, frozen)
+        timings['compileMs'] += ms
     for number, (module, sources) in enumerate(per_module.items()):
-        label_sources = sorted(os.path.basename(s) for s in sources)
+        label_sources = sorted(domain_labels.get(s, os.path.basename(s)) for s in sources)
         search = [patches_dir, modules_dir]
         if backend == "apparition":
             if group_sources.get(module):
@@ -708,6 +871,8 @@ def command_patch(options):
                     if original is None:
                         raise Failure(f"{entry['symbol']} is not an exported entry in this build", "rebuild the app with this boundary declared before injecting", rebuildNeeded=True)
                     entries.append({**entry, **original})
+            if len(entries) > 64:
+                raise Failure("the native entry transaction exceeds 64 roots", "split independent domains into separate calls or rebuild; a domain cannot be split across transactions", rebuildNeeded=True)
             manifest = json.dumps({"version": 1, "entries": entries}, separators=(",", ":"))
             manifest_source = os.path.join(work, "EntryManifest.swift")
             with open(manifest_source, "w") as handle:
@@ -744,6 +909,16 @@ def command_patch(options):
         with open(source, "w") as handle:
             handle.write(run_source(app_module, options.run, app_files, loaded))
         name = next_patch_name(options.dir, ledger, "Run")
+        if coverage_names:
+            sil, ms = compile_now(state, app_module, [source], name + "-coverage", work, module_name=name,
+                                  search=[patches_dir, modules_dir], emit_sil=True)
+            timings['compileMs'] += ms
+            try:
+                rejected = incoming_uses(read(sil).decode("utf-8"), app_module, coverage_names, [], require_definitions=False)
+            except ValueError as error:
+                raise Failure(str(error), "keep snippets behind the explicit domain entries; no patch was applied", rebuildNeeded=True)
+            if rejected:
+                raise Failure("the run snippet accesses implementation helpers outside their entries", "call the stable public entry instead; no patch was signed or applied", rebuildNeeded=True)
         dylib, ms = compile_now(state, app_module, [source], name, work, module_name=name,
                                 search=[patches_dir, modules_dir])
         timings["compileMs"] += ms
@@ -755,7 +930,10 @@ def command_patch(options):
     with open(record_file, "w") as handle:
         json.dump(record, handle)
     say(ok=True, dylibs=dylibs, changed=[p for p in changed], files=reports, timings=timings,
-        commit=[p for p in changed], record=record_file)
+        commit=[p for p in changed], record=record_file, sourceSnapshots=snapshots_file,
+        domainCoverage=({'scope': 'captured app-module sources and this snippet', 'namespaces': coverage_names,
+                         'generations': ['build', 'live', 'candidate'],
+                         'recompiledSources': sorted({p for paths in selected_domains.values() for p in paths})} if coverage_names else None))
 
 
 def report_for(reports, path, root):
@@ -848,11 +1026,18 @@ def command_runtime(options):
 
 def command_commit(options):
     live = os.path.join(options.dir, "live")
+    snapshots = {}
+    if getattr(options, 'sources', None):
+        with open(options.sources) as handle:
+            snapshots = json.load(handle)
     for path in options.file or []:
-        if os.path.isfile(path):
+        source = snapshots.get(path, path)
+        if path in snapshots and not os.path.isfile(source):
+            raise Failure('the compiled source snapshot is missing', 'relaunch the app to reset its source ledger before patching again')
+        if os.path.isfile(source):
             target = os.path.join(live, path.lstrip("/"))
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            shutil.copyfile(path, target)
+            shutil.copyfile(source, target)
     # The patches the app loaded join the ledger, so later patches and `run` snippets import them.
     recorded = 0
     if options.record:
@@ -925,6 +1110,7 @@ def main():
     commit.add_argument("--dir", required=True)
     commit.add_argument("--file", action="append")
     commit.add_argument("--record")
+    commit.add_argument("--sources", help="exact compiled source snapshots to record as live")
     runtime = sub.add_parser("runtime")
     runtime.add_argument("--dir", required=True)
     runtime.add_argument("--out", required=True)
