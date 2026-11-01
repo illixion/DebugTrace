@@ -1,0 +1,7 @@
+#!/bin/sh
+# Builds the tool on first use (and after its sources or DebugTrace change), then runs it.
+# Usage: see `debugtrace-decrypt --help`.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+swift build -c release --package-path "$here" >&2 || exit 1
+exec "$here/.build/release/debugtrace-decrypt" "$@"

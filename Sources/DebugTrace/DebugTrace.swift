@@ -155,17 +155,40 @@ public enum DebugTrace {
     /// download by id.
     @MainActor public private(set) static var recentArchives: [DebugTraceArchive] = []
 
+    /// Captures, seals and keeps a trace in one step.
     @MainActor
     public static func capture(
         note: String? = nil,
         surface: DebugSurface = .shared,
         logWindowSeconds: Int? = nil,
+        options: DebugTraceCaptureOptions = .standard,
         diagnostics: [DebugCrashReport]? = nil
     ) async throws -> DebugTraceArchive {
-        let archive = try await DebugTraceBuilder.build(
-            note: note, surface: surface, configuration: configuration, credential: credential,
-            logWindowSeconds: logWindowSeconds,
+        var options = options
+        if let logWindowSeconds { options.logWindowSeconds = logWindowSeconds }
+        return try seal(await stage(note: note, surface: surface, options: options, diagnostics: diagnostics))
+    }
+
+    /// Gathers a trace's files without sealing it, so the person sending it
+    /// can read each file and remove some first (`DebugTraceStage.remove`).
+    /// `seal` then writes the manifest over what is left.
+    @MainActor
+    public static func stage(
+        note: String? = nil,
+        surface: DebugSurface = .shared,
+        options: DebugTraceCaptureOptions = .standard,
+        diagnostics: [DebugCrashReport]? = nil
+    ) async throws -> DebugTraceStage {
+        try await DebugTraceBuilder.stage(
+            note: note, surface: surface, configuration: configuration, options: options,
             diagnostics: diagnostics ?? DebugCrashReports.shared.recent())
+    }
+
+    /// Writes the manifest over the staged files, signs it with the build's
+    /// credential if there is one, zips it and keeps it in `recentArchives`.
+    @MainActor
+    public static func seal(_ stage: DebugTraceStage) throws -> DebugTraceArchive {
+        let archive = try DebugTraceBuilder.seal(stage, credential: credential)
         recentArchives.append(archive)
         if recentArchives.count > DebugTraceBuilder.keptArchives {
             recentArchives.removeFirst(recentArchives.count - DebugTraceBuilder.keptArchives)

@@ -234,16 +234,17 @@ extension Result {
     }
 
     @Test func signedTraceVerifiesFileByFile() async throws {
-        DebugTrace.setCredential(try credential())
-        defer { DebugTrace.setCredential(nil) }
         let surface = DebugSurface()
         surface.register(.query("world", "world state") { _ in ["loaded": true, "password": "hunter2"] as JSONValue })
         surface.registerAttachment("crash.log") { Data("boom".utf8) }
         DebugTrace.mark("test.captureStarted")
 
-        let archive = try await DebugTrace.capture(note: "investigating", surface: surface, logWindowSeconds: 60)
+        // Sealed with the credential passed in rather than set globally: other
+        // suites run in parallel and set the shared credential to nil.
+        let stage = try await DebugTrace.stage(note: "investigating", surface: surface,
+                                               options: .init(logWindowSeconds: 60))
+        let archive = try DebugTraceBuilder.seal(stage, credential: try credential())
         #expect(archive.signed)
-        #expect(DebugTrace.archive(id: archive.id)?.url == archive.url)
 
         let names = try run("/usr/bin/unzip", ["-Z1", archive.url.path]).text.split(separator: "\n").map(String.init)
         for expected in ["manifest.json", "manifest.sig", "README.md", "info.json", "snapshot.json",

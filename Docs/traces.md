@@ -27,6 +27,40 @@ A verifier must reject any file not listed in the manifest.
   answers `{error: "why"}` on refusal; `DebugTraceView` shows that reason and stays open to retry, and every outcome (sent, refused, no answer) is also a `DebugTrace` log line in the app. Verified traces
   land unpacked in `~/Projects/appstore/data/traces/<traceId>/files/`.
 
+**Choosing what goes in, and previewing it.** `DebugTrace.capture` is two steps an app can take
+apart: `stage(note:options:)` gathers the files, redacted, and writes nothing. `seal(_:)` writes
+the manifest over what is left, signs it if the build has a credential, and zips it. Between
+the two, the person can read every file (`DebugTraceStagedFile`: path, bytes, category, a one-line
+`summary`, `text`) and take some out (`stage.remove(path)`, `remove(category:)`). The manifest
+lists only what was sealed, so the store's verifier needs no change.
+
+- `DebugTraceCaptureOptions.categories`: `logs` (`logs.txt`, `system-log.txt`), `breadcrumbs`,
+  `appState` (`snapshot.json`, binary results, attachments), `crashReports` (`crashes/`).
+  `README.md`, `info.json` and `note.txt` always go in.
+- `DebugTraceCaptureOptions.privacy` can only tighten: `.release` on a development build gives
+  what a release build would export (release-safe endpoints only, no unified log, `info.json`
+  saying `release`). Log lines are exported without private values in both modes already.
+- `.report` is the preset for a problem report sent to a public tracker: release privacy, crash
+  reports left out until the person ticks them. MetricKit's exception reason can carry strings
+  the app never chose to log.
+
+**Encrypted traces (`.trace`)** let a person attach a trace to a public issue that only the
+maintainer can open. `DebugTrace.encrypt(archive, to: DebugTraceRecipient(publicKey:))` writes
+`<name>.trace` beside the zip: HPKE (RFC 9180, base mode, X25519 / HKDF-SHA256 /
+ChaCha20-Poly1305, `info` `debugtrace/hpke/1`) over the whole zip. The header (magic
+`DTRCHPKE`, version 1, the recipient key's id, the encapsulated key) is the AAD; the layout is
+in `DebugTraceEncryption`. The zip inside is an ordinary trace, so once opened it is read like
+any other.
+
+- The maintainer's side is `Tools/debugtrace-decrypt/debugtrace-decrypt` (a small Swift package
+  over DebugTrace; it builds itself on first run). `keygen` makes a key pair and prints the
+  public key the app embeds. `<file.trace>` writes the zip beside it. `keys` lists the stored
+  keys, `encrypt <zip> <public key>` does what the app does, for testing. Private keys are
+  `~/.local/state/debugtrace/report-keys/<keyId>.key`, mode 600 (`DEBUGTRACE_REPORT_KEYS`
+  overrides). Each file names its key id, so old keys keep working beside new ones.
+- A public build has no credential, so its traces are unsigned: the encryption says who can
+  read it, not who made it.
+
 **OS diagnostics (MetricKit)** (`DebugCrashReports`): `DebugTrace.configure` subscribes to MetricKit
 (`MetricManager` on 27+, `MXMetricManager` before; not on tvOS), which hands the app the crash,
 hang, CPU- and disk-write-exception diagnostics of an earlier run at its next launch. Each is kept

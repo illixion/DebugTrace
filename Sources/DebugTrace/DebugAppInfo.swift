@@ -58,7 +58,7 @@ public struct DebugAppInfo: Codable, Sendable {
     public let trace: Trace
     public let capturedAt: String
 
-    public static func current() -> DebugAppInfo {
+    public static func current(privacy: DebugPrivacyMode? = nil) -> DebugAppInfo {
         let bundle = Bundle.main
         let info = bundle.infoDictionary ?? [:]
         let processInfo = ProcessInfo.processInfo
@@ -93,7 +93,7 @@ public struct DebugAppInfo: Codable, Sendable {
                 signingKeyId: credential?.keyId,
                 uploadConfigured: credential?.uploadURL != nil,
                 subsystems: DebugTrace.configuration.subsystems,
-                privacy: DebugTrace.privacy,
+                privacy: privacy ?? DebugTrace.privacy,
                 logBuffer: DebugLogBuffer.shared.stats),
             capturedAt: DebugTime.iso(Date()))
     }

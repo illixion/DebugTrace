@@ -14,12 +14,13 @@ up in all three. That is the whole design.
 | Product | Sources | What |
 |---|---|---|
 | `DebugLog` | `Sources/DebugLog` | the logging facility: `DebugLogger`, `DebugLogMessage`, `DebugLogHub` + `DebugLogSink`, the system sink and the ring `DebugLogBuffer`. No dependencies, builds on Linux. Logging-only packages link just this. |
-| `DebugTrace` | `Sources/DebugTrace` | re-exports `DebugLog`; `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder and zip, log reader, breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links only `DebugLog`. |
+| `DebugTrace` | `Sources/DebugTrace` | re-exports `DebugLog`; `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder (staged: `stage` then `seal`) and zip, HPKE `.trace` encryption, log reader, breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links only `DebugLog`. |
 | `DebugTraceUI` | `Sources/DebugTraceUI` | `DebugTraceView`/`DebugTraceButton`, `DebugApprovalWindow`, `DebugPatchRefresh` (`@PatchRefresh` and friends) |
 | `DebugTraceServer` | `Sources/DebugTraceServer` | HTTP + MCP listener, approval, `_profile` (`DebugProfiler` over the C walker `DebugTraceSampler`), `_screenshot`/`_screen` (`DebugScreenCapture`), patch-runtime loader |
 | `DebugTraceInject` | `Sources/DebugTraceInject` | `_inject` / `_patches`: loads a signed patch dylib. Embedded by `build-and-sign --inject`, never linked by apps. |
 | `debugtrace-mcp` | `Tools/debugtrace-mcp` | the `apps` MCP server every agent uses (stdio, no dependencies): `apps`, `help`, `call`, `trace`, `inject` |
 | `debugtrace-symbolicate` | `Tools/debugtrace-symbolicate` | resolves MetricKit and .ips reports against immutable per-build dSYMs; also reads legacy app/device slots |
+| `debugtrace-decrypt` | `Tools/debugtrace-decrypt` | makes the key pair for encrypted `.trace` reports and opens them (Swift package over DebugTrace) |
 | `debugtrace-inject` | `Tools/debugtrace-inject` | patch pipeline: the Python driver `debugtrace-inject` and the SwiftSyntax `Rewriter/` |
 
 Tests: `Tests/DebugLogTests` (also run on Linux), `Tests/DebugTraceTests`, `…ServerTests`, `…InjectTests` (Swift) and `Tests/DebugTraceMCPTests`
