@@ -435,8 +435,8 @@ def describe(session):
     if session.get("injectDir"):
         described["inject"] = {"ready": True, "note": "launched with --inject: edit Swift files, then call `inject`"}
         try:
-            with open(os.path.join(session["injectDir"], "modules.json")) as handle:
-                backend = json.load(handle).get("backend", "dynamic")
+            with open(os.path.join(session["injectDir"], "modules.json")) as modules:
+                backend = json.load(modules).get("backend", "dynamic")
             described["inject"]["backend"] = backend
             if backend == "apparition":
                 described["inject"]["note"] = "native entry boundaries; use apparition inject on the build Mac, or attach Apparition JIT before MCP inject"
@@ -775,8 +775,8 @@ def tool_inject(arguments):
 
 def inject_session(arguments, session, directory):
     try:
-        with open(os.path.join(directory, "modules.json")) as handle:
-            backend = json.load(handle).get("backend", "dynamic")
+        with open(os.path.join(directory, "modules.json")) as modules:
+            backend = json.load(modules).get("backend", "dynamic")
     except (OSError, ValueError):
         backend = "dynamic"
     files = arguments.get("files") or []
@@ -1008,8 +1008,8 @@ def main():
                 directory = session.get("injectDir")
                 if not directory:
                     raise ToolError("this app has no captured live-patching build", "launch it with build-and-sign --run --mcp --inject")
-                with open(os.path.join(directory, "modules.json")) as handle:
-                    backend = json.load(handle).get("backend", "dynamic")
+                with open(os.path.join(directory, "modules.json")) as modules:
+                    backend = json.load(modules).get("backend", "dynamic")
                 if backend not in ("dynamic", "apparition"):
                     raise ToolError("unknown recorded patch backend", "rebuild the app with dynamic or apparition as its backend")
                 _, info = app_call(session, "_info", {})
