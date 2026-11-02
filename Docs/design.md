@@ -10,7 +10,7 @@ exception, decided with the user on 2026-09-29, for three reasons:
 - **Deployment floor.** RAVESDK's platforms are iOS 26 and up, and SwiftPM floors are
   package-wide. The web-yt-dlp player and RegentChat target iOS 18 and are meant to adopt
   this package.
-- **It is tooling, not app SDK.** It is the app-side half of the build-and-sign / appstore
+- **It is tooling, not app SDK.** It is the app-side half of the build-and-sign / Apparition Store
   infrastructure, which is slated to be open-sourced separately.
 - **It replaces RAVEEngine's `RAVEDebugServer` outright** (no compatibility shim; the user
   pushes all repos together, so there is no public desync).
@@ -36,7 +36,7 @@ it from the app, by registering an endpoint.
 
 Done: this package; Oneiros and spatial-ai-character on `DebugTraceServer`, with
 `RAVEDebugServer` deleted and a `DebugTraceButton` in RAVEConsole; every RAVE app on
-`DebugLogger` and `startIfRequested`; build-and-sign keys, the key ledger, and the appstore's
+`DebugLogger` and `startIfRequested`; build-and-sign keys, the key ledger, and the Apparition Store's
 verified upload and Traces view. Not yet done:
 
 4. Typed per-app providers. Raven's `LabControlServer`. The apps outside RAVE (web-yt-dlp;

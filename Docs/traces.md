@@ -19,13 +19,13 @@ A verifier must reject any file not listed in the manifest.
   `CommandToken`) is written by `~/bin/build-and-sign` (Step 4.7) into every dev build of an
   app that links DebugTrace, whatever the launch flags, so Upload always works. Not for
   `--distribution`. The public half goes to the key ledger,
-  `~/.local/state/debugtrace/keys/<keyId>.json`, which the appstore verifies against.
+  `~/.local/state/debugtrace/keys/<keyId>.json`, which the Apparition Store verifies against.
 - `format: "debugtrace/1"`, the manifest keys and `manifest.sig` are verified by the
-  appstore server (`~/Projects/appstore/server.js`).
+  Apparition Store server (`~/Projects/Apparition/store/server.js`).
 - The upload is a POST of the zip body, `Content-Type: application/zip`, with
   `X-DebugTrace-Id` and `X-DebugTrace-Key-Id` headers, to `POST /api/traces`. The store
   answers `{error: "why"}` on refusal; `DebugTraceView` shows that reason and stays open to retry, and every outcome (sent, refused, no answer) is also a `DebugTrace` log line in the app. Verified traces
-  land unpacked in `<data>/traces/<traceId>/files/`, where `<data>` is `~/Library/Application Support/Apparition/Service/data` when the Apparition desktop app runs the appstore, else the appstore checkout's `data/`.
+  land unpacked in `<data>/traces/<traceId>/files/`, where `<data>` is `~/Library/Application Support/Apparition/Store/data` when the Apparition desktop app runs the Apparition Store, else the Apparition Store checkout's `data/`.
 
 **Choosing what goes in, and previewing it.** `DebugTrace.capture` is two steps an app can take
 apart: `stage(note:options:)` gathers the files, redacted, and writes nothing. `seal(_:)` writes
@@ -92,7 +92,7 @@ Turn it off with `collectsDiagnostics: false`.
   (`JSONValueDepth.swift`).
 - **Symbolicating:** `Tools/debugtrace-symbolicate <trace id>` prints the blamed thread (`--all`
   for every thread) with app frames resolved to function and line; Apple's frames stay
-  `name +offset`. It reads the appstore's `data/traces/<id>/files/crashes/` and the dSYM archive.
+  `name +offset`. It reads the Apparition Store's `data/traces/<id>/files/crashes/` and the dSYM archive.
   `build-and-sign` keeps immutable symbol sets in
   `~/.local/state/debugtrace/dsyms/<bundleId>@<buildId>/`. The build ID is the public per-build
   credential ID, also recorded by the build service and trace receiver; it is distinct from
@@ -108,10 +108,10 @@ Turn it off with `collectsDiagnostics: false`.
   Checked on xrTimer 2026-10-09: with the build folder's dSYM already replaced by a newer build,
   the archived one resolved the crash to its closure and line.
 - **The `.ips` itself** (full crash log, Apple's frames symbolicated; the only report on tvOS) is
-  pulled from each device by the appstore's poller (`devicectl … --domain-type systemCrashLogs`,
+  pulled from each device by the Apparition Store's poller (`devicectl … --domain-type systemCrashLogs`,
   also while the device is locked) and shown beside the traces. `debugtrace-symbolicate` reads an
-  `.ips` too. The appstore links it to the trace of the same crash by app, pid and time.
-- **Agents** reach all of this through the appstore's `bin/crash-reports` (`list`, `show`, `done`):
+  `.ips` too. The Apparition Store links it to the trace of the same crash by app, pid and time.
+- **Agents** reach all of this through the Apparition Store's `bin/crash-reports` (`list`, `show`, `done`):
   `~/Projects/CLAUDE.md` tells them to look there first and, once a crash is fixed and verified, to
   move what they investigated to the Trash with `done`, never `rm`.
 - No wire-format change: the store verifies any listed file, and `crashes/` is just more files.

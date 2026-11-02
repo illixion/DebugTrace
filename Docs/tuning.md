@@ -36,7 +36,7 @@ Endpoints: `_tunables` lists every registered value (key, kind, label, group, va
 default, range, step, choices, `tuned`); `_tune {key, value}` sets one (clamped);
 `_tune {reset: true[, key]}` restores the defaults.
 
-## On the appstore page
+## On the Apparition Store page
 
 Debug › the app › **Panels**:
 - **Tunables** shows every registered value, grouped, as sliders, toggles and menus. Moving

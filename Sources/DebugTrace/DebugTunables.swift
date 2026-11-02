@@ -11,7 +11,7 @@ import Observation
 /// ```
 ///
 /// and gets the default until someone moves it. The first read registers it; the `_tunables`
-/// query lists every registered value with its range and `_tune` changes one, so the appstore's
+/// query lists every registered value with its range and `_tune` changes one, so the Apparition Store's
 /// Debug › Panels page and an agent (`call _tune`) can drive it with no endpoint written for
 /// it. Reads are a lock and a dictionary lookup, cheap enough for a render loop.
 ///
@@ -279,7 +279,7 @@ extension DebugSurface {
     func registerTunableBuiltins() {
         register(.query(
             "_tunables",
-            "Values the app reads through DebugTunables (sliders, toggles and choices a person tunes by feel): key, kind, label, group, current value, default, range, step and choices, sorted by key. `tuned` entries differ from their default. Change one with `_tune`. Only tunables whose code has run are listed. The appstore's Debug › Panels page shows these as controls.",
+            "Values the app reads through DebugTunables (sliders, toggles and choices a person tunes by feel): key, kind, label, group, current value, default, range, step and choices, sorted by key. `tuned` entries differ from their default. Change one with `_tune`. Only tunables whose code has run are listed. The Apparition Store's Debug › Panels page shows these as controls.",
             trace: .automatic
         ) { _ in
             DebugTunables.entries.map(TunableReply.init)

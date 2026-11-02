@@ -18,7 +18,7 @@ still works:
     help(app, endpoint?)          the app's self-describing API, with schemas
     call(app, endpoint, arguments?)  run one endpoint
     trace(app, note?)             capture a debug trace and save the zip here
-    panel(app, name, controls)    a tuning panel the user drives from the appstore page
+    panel(app, name, controls)    a tuning panel the user drives from the Apparition Store page
     inject(app, files?, run?)     apply edited Swift source to the running app, no rebuild
 
 Apps are found two ways: the session records above, and Bonjour. Every dev
@@ -37,7 +37,7 @@ build key id. This preserves the build's injection metadata without listing a
 server that is no longer advertising.
 
 `debugtrace-mcp discover` prints what is found, as JSON (tokens left out),
-for other tools on this Mac such as the appstore page.
+for other tools on this Mac such as the Apparition Store page.
 
 `app` may be omitted when only one is running. Each launch has its own bearer
 token, which bas passes to the app and keeps in the session record (mode 600),
@@ -94,7 +94,7 @@ INSTRUCTIONS = (
     "`inject` with `run` evaluates Swift in the live app. An --inject build runs Swift code about 25-35% "
     "slower, so measure performance on a normal build.\n"
     "- The user is tuning something by feel (a brightness, a curve, a timing): read it through "
-    "`DebugTunables` in the code (inject it, or rebuild) and they get sliders on the appstore's Debug › Panels page; "
+    "`DebugTunables` in the code (inject it, or rebuild) and they get sliders on the Apparition Store's Debug › Panels page; "
     "`panel` builds a hand-picked panel over tunables and endpoints. Read `_tunables` for what they settled on.\n"
     "When one app runs on two devices, address it as bundleId@device (com.example.app@ixPhone)."
 )
@@ -165,7 +165,7 @@ TOOLS = [
     },
     {
         "name": "panel",
-        "description": "Build a tuning panel for a person to poke the running app by hand: sliders, toggles, choices, buttons and live readouts, shown on the appstore's Debug › Panels page (on the Mac, or on a phone through the store) and kept per app across launches. Use it when the user is judging something by feel (a brightness, a curve, a timing) so they can try values themselves while you keep `call`. Controls drive either a tunable (a value the app reads through `DebugTunables.number/integer/boolean/choice(key, default, …)`; `_tunables` lists them and they already get an automatic panel, so build one only to pick, order or relabel) or any endpoint: a slider/toggle/choice sends its value as `argument` along with fixed `arguments`, a button calls the endpoint, a readout calls a query every `refreshSeconds` and shows `path` (dotted, into the reply's data). No tunable for what the user wants yet? Add a `DebugTunables` read in the code and `inject` it, or ask for a rebuild. Pass `controls` to create or replace the panel `name`; `remove: true` deletes it; neither lists the app's panels.",
+        "description": "Build a tuning panel for a person to poke the running app by hand: sliders, toggles, choices, buttons and live readouts, shown on the Apparition Store's Debug › Panels page (on the Mac, or on a phone through the store) and kept per app across launches. Use it when the user is judging something by feel (a brightness, a curve, a timing) so they can try values themselves while you keep `call`. Controls drive either a tunable (a value the app reads through `DebugTunables.number/integer/boolean/choice(key, default, …)`; `_tunables` lists them and they already get an automatic panel, so build one only to pick, order or relabel) or any endpoint: a slider/toggle/choice sends its value as `argument` along with fixed `arguments`, a button calls the endpoint, a readout calls a query every `refreshSeconds` and shows `path` (dotted, into the reply's data). No tunable for what the user wants yet? Add a `DebugTunables` read in the code and `inject` it, or ask for a rebuild. Pass `controls` to create or replace the panel `name`; `remove: true` deletes it; neither lists the app's panels.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -999,7 +999,7 @@ def tool_panel(arguments):
         json.dump(panel, handle, indent=2)
     os.replace(temporary, path)
     return text_result({"ok": True, "bundleId": bundle, "name": name, "controls": len(controls), "path": path,
-                        "hint": "the user opens it in the appstore: Debug › the app › Panels (it refreshes on its own)"})
+                        "hint": "the user opens it in the Apparition Store: Debug › the app › Panels (it refreshes on its own)"})
 
 
 HANDLERS = {"panel": tool_panel, "apps": tool_apps, "help": tool_help, "call": tool_call, "inject": tool_inject, "trace": tool_trace}

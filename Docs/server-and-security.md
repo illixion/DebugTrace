@@ -31,7 +31,7 @@ TestFlight) never listens: `requested(...)` and `start()` both refuse.
   ledger record whose token makes that tag, and lists the app under that record's identity.
   `txtvers=1` records from older builds, which name their `keyId`, are still recognised.
   `debugtrace-mcp discover` prints the same as JSON (no tokens) for other tools, such as the
-  appstore page. Bonjour only finds apps on the local network. An attachable app is then
+  Apparition Store page. Bonjour only finds apps on the local network. An attachable app is then
   reached at the device's tailnet name (its name lowercased) when that port answers, with the
   `.local` host as the fallback: macOS Local Network privacy silently refuses LAN connections
   from Python, Xcode's `/usr/bin/python3` included ("No route to host"), and WireGuard keeps
@@ -89,7 +89,7 @@ text and locations are personal.
     alert attaches to the frontmost window, where 3D content (Hypnos's 3D player) hides it, and an
     immersive-only app has no window for it at all. `.custom(_:silence:)` is for
     an app's own UI; `.allowAll` is for tests. `debugtrace-mcp` calls itself "An agent on
-    <host>" (`DEBUGTRACE_CLIENT_NAME` overrides), the appstore page "App Store page on <host>".
+    <host>" (`DEBUGTRACE_CLIENT_NAME` overrides), the Apparition Store page "Apparition Store page on <host>".
 - **Three questions, asked differently.** Debug access (above) is asked once per client, optionally
   for the build. **Code changes** (`_inject`) are asked for every patch, with "Allow for 15 Minutes" as
   the only way to skip asking again; never remembered for the build or across launches

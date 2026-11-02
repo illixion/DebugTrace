@@ -54,7 +54,7 @@ Each is explained in the page named; this is the checklist.
 - **Keep the `listening on port N` wording and the markers `DEBUGTRACE_STDERR`, `DEBUGTRACE_SERVER`**: `build-and-sign` greps for them ([server-and-security.md](Docs/server-and-security.md)).
 - **Nothing a stranger can read may identify the app, build or device** (Bonjour, unauthenticated `GET /`).
 - **Listing apps sends no request to any app** (`apps` reads records only; a test enforces it).
-- **The trace wire formats change only together with the appstore repo** ([traces.md](Docs/traces.md)).
+- **The trace wire formats change only together with the Apparition Store (`store/` in the Apparition repo)** ([traces.md](Docs/traces.md)).
 - **A patch applies all or nothing**; `inject` says "rebuild" for anything a patch cannot do ([live-patching.md](Docs/live-patching.md)).
 - **A new endpoint's `releaseSafe` is a decision**: only data with no personal content.
 - **An endpoint that returns the screen declares `sensitivity: .screenCapture`**, and no app registers an

@@ -3,7 +3,7 @@
 
     debugtrace-symbolicate <trace id | trace folder | crashes/<id>.json | crash.ips> [--all] [--dsyms DIR]
 
-A trace id is looked up in the appstore's data/traces (APPSTORE_DATA overrides). dSYMs
+A trace id is looked up in the Apparition Store's data/traces (STORE_DATA overrides). dSYMs
 come from ~/.local/state/debugtrace/dsyms (DEBUGTRACE_DSYM_DIR, or --dsyms): build-and-sign
 keeps immutable sets per build, indexed by binary UUID (legacy app/device slots are also read). Frames of
 binaries it has no dSYM for (Apple's, or an older build) are printed as `name +offset`, or with
@@ -22,10 +22,10 @@ import sys
 
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 DEFAULT_DSYMS = os.environ.get("DEBUGTRACE_DSYM_DIR") or os.path.join(STATE, "debugtrace", "dsyms")
-# The Apparition desktop app keeps the service it runs in Application Support; an appstore checkout
-# run directly keeps its data in ~/Projects/appstore/data.
-_HOSTED_DATA = os.path.expanduser("~/Library/Application Support/Apparition/Service/data")
-DEFAULT_TRACES = os.path.join(os.environ.get("APPSTORE_DATA") or (_HOSTED_DATA if os.path.isdir(_HOSTED_DATA) else os.path.expanduser("~/Projects/appstore/data")), "traces")
+# The Apparition desktop app keeps the Apparition Store it runs in Application Support; the store
+# run on its own from an Apparition checkout keeps its data in store/data there.
+_HOSTED_DATA = os.path.expanduser("~/Library/Application Support/Apparition/Store/data")
+DEFAULT_TRACES = os.path.join(os.environ.get("STORE_DATA") or (_HOSTED_DATA if os.path.isdir(_HOSTED_DATA) else os.path.expanduser("~/Projects/Apparition/store/data")), "traces")
 
 
 def report_files(target):
