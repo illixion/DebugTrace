@@ -22,7 +22,10 @@ import sys
 
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 DEFAULT_DSYMS = os.environ.get("DEBUGTRACE_DSYM_DIR") or os.path.join(STATE, "debugtrace", "dsyms")
-DEFAULT_TRACES = os.path.join(os.environ.get("APPSTORE_DATA") or os.path.expanduser("~/Projects/appstore/data"), "traces")
+# The Apparition desktop app keeps the service it runs in Application Support; an appstore checkout
+# run directly keeps its data in ~/Projects/appstore/data.
+_HOSTED_DATA = os.path.expanduser("~/Library/Application Support/Apparition/Service/data")
+DEFAULT_TRACES = os.path.join(os.environ.get("APPSTORE_DATA") or (_HOSTED_DATA if os.path.isdir(_HOSTED_DATA) else os.path.expanduser("~/Projects/appstore/data")), "traces")
 
 
 def report_files(target):

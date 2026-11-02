@@ -25,7 +25,7 @@ A verifier must reject any file not listed in the manifest.
 - The upload is a POST of the zip body, `Content-Type: application/zip`, with
   `X-DebugTrace-Id` and `X-DebugTrace-Key-Id` headers, to `POST /api/traces`. The store
   answers `{error: "why"}` on refusal; `DebugTraceView` shows that reason and stays open to retry, and every outcome (sent, refused, no answer) is also a `DebugTrace` log line in the app. Verified traces
-  land unpacked in `~/Projects/appstore/data/traces/<traceId>/files/`.
+  land unpacked in `<data>/traces/<traceId>/files/`, where `<data>` is `~/Library/Application Support/Apparition/Service/data` when the Apparition desktop app runs the appstore, else the appstore checkout's `data/`.
 
 **Choosing what goes in, and previewing it.** `DebugTrace.capture` is two steps an app can take
 apart: `stage(note:options:)` gathers the files, redacted, and writes nothing. `seal(_:)` writes
