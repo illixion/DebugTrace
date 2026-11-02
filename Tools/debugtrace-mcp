@@ -18,6 +18,7 @@ still works:
     help(app, endpoint?)          the app's self-describing API, with schemas
     call(app, endpoint, arguments?)  run one endpoint
     trace(app, note?)             capture a debug trace and save the zip here
+    panel(app, name, controls)    a tuning panel the user drives from the appstore page
     inject(app, files?, run?)     apply edited Swift source to the running app, no rebuild
 
 Apps are found two ways: the session records above, and Bonjour. Every dev
@@ -92,6 +93,9 @@ INSTRUCTIONS = (
     "view's structure (a modifier added or removed) is refused unless a `.rebuildsOnPatch()` covers that view; values patch freely. "
     "`inject` with `run` evaluates Swift in the live app. An --inject build runs Swift code about 25-35% "
     "slower, so measure performance on a normal build.\n"
+    "- The user is tuning something by feel (a brightness, a curve, a timing): read it through "
+    "`DebugTunables` in the code (inject it, or rebuild) and they get sliders on the appstore's Debug › Panels page; "
+    "`panel` builds a hand-picked panel over tunables and endpoints. Read `_tunables` for what they settled on.\n"
     "When one app runs on two devices, address it as bundleId@device (com.example.app@ixPhone)."
 )
 
@@ -158,6 +162,40 @@ TOOLS = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
+    {
+        "name": "panel",
+        "description": "Build a tuning panel for a person to poke the running app by hand: sliders, toggles, choices, buttons and live readouts, shown on the appstore's Debug › Panels page (on the Mac, or on a phone through the store) and kept per app across launches. Use it when the user is judging something by feel (a brightness, a curve, a timing) so they can try values themselves while you keep `call`. Controls drive either a tunable (a value the app reads through `DebugTunables.number/integer/boolean/choice(key, default, …)`; `_tunables` lists them and they already get an automatic panel, so build one only to pick, order or relabel) or any endpoint: a slider/toggle/choice sends its value as `argument` along with fixed `arguments`, a button calls the endpoint, a readout calls a query every `refreshSeconds` and shows `path` (dotted, into the reply's data). No tunable for what the user wants yet? Add a `DebugTunables` read in the code and `inject` it, or ask for a rebuild. Pass `controls` to create or replace the panel `name`; `remove: true` deletes it; neither lists the app's panels.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "app name or bundle id (a bundle id works when the app isn't running); optional when only one app is running"},
+                "name": {"type": "string", "description": "panel id, lowercase letters, digits and dashes, e.g. hdr-tuning"},
+                "title": {"type": "string", "description": "heading shown above the controls"},
+                "note": {"type": "string", "description": "one line under the title: what to look for while tuning"},
+                "controls": {"type": "array", "description": "in display order", "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["slider", "toggle", "choice", "button", "readout"]},
+                        "label": {"type": "string"},
+                        "tunable": {"type": "string", "description": "a DebugTunables key; range, step, choices and the current value come from the app"},
+                        "endpoint": {"type": "string", "description": "endpoint to call instead of a tunable"},
+                        "argument": {"type": "string", "description": "slider/toggle/choice: the argument name the value is sent as"},
+                        "arguments": {"type": "object", "description": "fixed arguments sent with every call"},
+                        "min": {"type": "number"}, "max": {"type": "number"}, "step": {"type": "number"},
+                        "choices": {"type": "array", "items": {"type": "string"}},
+                        "value": {"description": "endpoint controls: the starting value shown"},
+                        "path": {"type": "string", "description": "readout: dotted path into the reply's data, e.g. stats.peakNits"},
+                        "refreshSeconds": {"type": "number", "minimum": 0.5, "maximum": 60, "description": "readout: how often to call (default 2)"},
+                    },
+                    "required": ["kind"],
+                    "additionalProperties": False,
+                }},
+                "remove": {"type": "boolean", "description": "delete the panel `name`"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False},
     },
 ]
 
@@ -883,7 +921,88 @@ def inject_session(arguments, session, directory):
     return text_result(summary)
 
 
-HANDLERS = {"apps": tool_apps, "help": tool_help, "call": tool_call, "inject": tool_inject, "trace": tool_trace}
+# MARK: panels
+
+PANELS_DIR = os.path.join(STATE_DIR, "panels")
+PANEL_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+CONTROL_KINDS = {"slider", "toggle", "choice", "button", "readout"}
+
+
+def panel_bundle(app):
+    """The app's bundle id: from a running session, or `app` itself when it is a bundle id."""
+    try:
+        return resolve(app)["bundleId"]
+    except ToolError:
+        if isinstance(app, str) and re.fullmatch(r"[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+", app.split("@")[0]):
+            return app.split("@")[0]
+        raise
+
+
+def check_control(index, control):
+    where = f"controls[{index}]"
+    kind = control.get("kind")
+    if kind not in CONTROL_KINDS:
+        raise ToolError(f"{where}.kind must be one of {', '.join(sorted(CONTROL_KINDS))}")
+    tunable, endpoint = control.get("tunable"), control.get("endpoint")
+    if bool(tunable) == bool(endpoint):
+        raise ToolError(f"{where} needs exactly one of `tunable` or `endpoint`",
+                        "a tunable is a DebugTunables key from `_tunables`; anything else goes through an endpoint")
+    if tunable and kind in ("button", "readout"):
+        raise ToolError(f"{where}: a {kind} drives an endpoint, not a tunable")
+    if endpoint and kind in ("slider", "toggle", "choice") and not control.get("argument"):
+        raise ToolError(f"{where}: a {kind} on an endpoint needs `argument`, the name its value is sent as")
+    if endpoint and kind == "slider" and not all(isinstance(control.get(k), (int, float)) for k in ("min", "max")):
+        raise ToolError(f"{where}: a slider on an endpoint needs numeric `min` and `max`")
+    if endpoint and kind == "choice" and not control.get("choices"):
+        raise ToolError(f"{where}: a choice on an endpoint needs `choices`")
+    if "arguments" in control and not isinstance(control["arguments"], dict):
+        raise ToolError(f"{where}.arguments must be an object")
+
+
+def tool_panel(arguments):
+    bundle = panel_bundle(arguments.get("app"))
+    directory = os.path.join(PANELS_DIR, bundle)
+    name = arguments.get("name")
+    if arguments.get("controls") is None and not arguments.get("remove"):
+        panels = []
+        for file in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+            if file.endswith(".json"):
+                try:
+                    with open(os.path.join(directory, file)) as handle:
+                        panels.append(json.load(handle))
+                except (OSError, ValueError):
+                    pass
+        return text_result({"bundleId": bundle, "panels": panels,
+                            "hint": "pass `name` and `controls` to create one; tunables already get an automatic panel"})
+    if not isinstance(name, str) or not PANEL_NAME.match(name):
+        raise ToolError("`name` must be lowercase letters, digits and dashes (e.g. hdr-tuning)")
+    path = os.path.join(directory, name + ".json")
+    if arguments.get("remove"):
+        existed = os.path.exists(path)
+        if existed:
+            os.remove(path)
+        return text_result({"ok": True, "removed": existed, "bundleId": bundle, "name": name})
+    controls = arguments["controls"]
+    if not isinstance(controls, list) or not controls:
+        raise ToolError("`controls` must be a non-empty array")
+    for index, control in enumerate(controls):
+        if not isinstance(control, dict):
+            raise ToolError(f"controls[{index}] must be an object")
+        check_control(index, control)
+    panel = {"name": name, "title": arguments.get("title") or name, "bundleId": bundle,
+             "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "controls": controls}
+    if arguments.get("note"):
+        panel["note"] = arguments["note"]
+    os.makedirs(directory, exist_ok=True)
+    temporary = path + ".tmp"
+    with open(temporary, "w") as handle:
+        json.dump(panel, handle, indent=2)
+    os.replace(temporary, path)
+    return text_result({"ok": True, "bundleId": bundle, "name": name, "controls": len(controls), "path": path,
+                        "hint": "the user opens it in the appstore: Debug › the app › Panels (it refreshes on its own)"})
+
+
+HANDLERS = {"panel": tool_panel, "apps": tool_apps, "help": tool_help, "call": tool_call, "inject": tool_inject, "trace": tool_trace}
 
 
 # MARK: Argument normalisation

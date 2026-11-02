@@ -271,6 +271,7 @@ public final class DebugSurface {
     }
 
     private func registerBuiltins() {
+        registerTunableBuiltins()
         register(.query("_info", "App identity (bundle id, git SHA build, version), device, process health (memory footprint, thermal state, uptime) and trace configuration, including the privacy mode and the log buffer's fill. Start here.",
                         releaseSafe: true) { _ in
             DebugAppInfo.current()
