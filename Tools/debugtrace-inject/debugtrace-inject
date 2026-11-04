@@ -63,7 +63,8 @@ def _rewriter_bin():
 
 
 REWRITER_BIN = _rewriter_bin()
-BAS = os.environ.get("DEBUGTRACE_BAS") or os.path.expanduser("~/bin/build-and-sign")
+# What signs a patch: build-and-sign, or a command with its arguments (`DEBUGTRACE_BAS="apparition build"`).
+BAS = shlex.split(os.environ.get("DEBUGTRACE_BAS") or "") or [os.path.expanduser("~/bin/build-and-sign")]
 
 # Arguments of the build's own compile command that a patch compile must not carry.
 DROP_WITH_VALUE = {
@@ -571,7 +572,7 @@ def run_source(module, snippet, private_files=(), patches=()):
 
 
 def sign(files, root):
-    result = subprocess.run([BAS, "--sign-dylib"] + files, capture_output=True, text=True, cwd=root)
+    result = subprocess.run(BAS + ["--sign-dylib"] + files, capture_output=True, text=True, cwd=root)
     if result.returncode != 0:
         tail = [l for l in (result.stdout + result.stderr).splitlines() if l.strip()][-6:]
         raise Failure("signing the patch failed", "check that build-and-sign can sign (certificate and profile in "

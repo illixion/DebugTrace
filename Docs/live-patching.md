@@ -27,8 +27,9 @@ fetch) diffs the token stream against the file as the running app has it and emi
 `@_dynamicReplacement` extensions for function and computed-property bodies that changed, copies new
 methods as they are, and **refuses** what a patch cannot do (below). `debugtrace-inject` compiles
 that with the module's own compiler arguments (recorded from `xcodebuild`'s log by `capture`),
-`build-and-sign --sign-dylib` signs it with the development identity, and the app `dlopen`s it
-through `_inject`. Later patches override earlier ones; a function changed back is replaced again
+`build-and-sign --sign-dylib` signs it with the development identity (`DEBUGTRACE_BAS` names another
+signer, a command with its arguments: `DEBUGTRACE_BAS="apparition build"` for Apparition's Rust port),
+and the app `dlopen`s it through `_inject`. Later patches override earlier ones; a function changed back is replaced again
 with its original body, because the diff is against the last-injected state (`build/inject/live/`),
 not the build. A relaunch (`_patches` empty) resets that state to the build.
 
