@@ -337,6 +337,18 @@ class Discovery(unittest.TestCase):
         finally:
             mcp.session_records, mcp.recent_discoveries = saved
 
+    def test_an_apparition_console_counts_as_a_live_streamer(self):
+        import subprocess
+        # `sh -c CMD NAME` shows NAME in its command line (`; :` keeps sh from exec-ing sleep).
+        streamers = [subprocess.Popen(["/bin/sh", "-c", "sleep 30; :", name]) for name in ("apparition launch", "devicectl", "something else")]
+        try:
+            self.assertEqual([mcp.pid_is_console_streamer(p.pid) for p in streamers], [True, True, False])
+        finally:
+            for process in streamers:
+                process.kill()
+                process.wait()
+        self.assertFalse(mcp.pid_is_console_streamer(None))
+
     def test_bonjour_recovers_injection_metadata_after_console_streamer_exits(self):
         import tempfile
         saved = (mcp.SESSIONS_DIR, mcp.pid_is_console_streamer, mcp.recent_discoveries)

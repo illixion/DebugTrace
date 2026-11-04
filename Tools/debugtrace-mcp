@@ -223,7 +223,9 @@ def pid_is_console_streamer(pid):
         command = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return False
-    return "devicectl" in command
+    # devicectl's console, or Apparition's (`apparition launch --console`), which build-and-sign
+    # uses for JIT and quiet devices and `apparition build` uses for every launch.
+    return "devicectl" in command or "apparition launch" in command
 
 
 # MARK: Bonjour
