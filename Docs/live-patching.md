@@ -158,6 +158,17 @@ an identifier, so a replacement's name is not a substring of its symbol: demangl
 named after a hash of its sources (`~/.local/state/debugtrace/bin/debugtrace-rewrite-<hash>`), so a worktree and the
 main checkout never run each other's.
 
+**A replacement keeps the isolation of what it replaces.** An actor's isolation is part of a method's type
+(`(isolated Library) -> …`), and a member of an actor's extension is isolated unless it says otherwise, so a
+replacement that dropped `nonisolated` was looked for under the wrong type: "replaced function 'subtitleStream(…)' of
+type '(isolated JellyfinLibrary) -> …' could not be found" (Hypnos on a Vision Pro, 2026-11-04). A dropped `nonisolated`
+on a computed property compiled, and the replacement could then read the actor's state from outside it. The rewriter
+now keeps `nonisolated` (with its argument, `nonisolated(nonsending)`), `consuming`/`borrowing`, and restates an
+enclosing extension's attributes and `nonisolated` (`nonisolated extension SomeActor`, `@MainActor extension Plain`)
+on the patch's extension, which new methods copied from it keep too. Global-actor isolation (`@MainActor`, or
+`-default-isolation MainActor`) is inferred from the replaced declaration by the compiler either way. Test:
+`test_10_…` in `test_inject_end_to_end.py`, an actor and a `@MainActor` class patched in a running macOS process.
+
 ## Making SwiftUI redraw after a patch
 
 A patch replaces a function body in memory. SwiftUI calls a view's `body` again only when an

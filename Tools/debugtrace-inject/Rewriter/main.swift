@@ -82,6 +82,29 @@ struct Callable {
     /// a patch replaces a body and cannot change how the function is declared.
     let decorations: String
     let node: Syntax
+    /// The enclosing extension's attributes and isolation (`@MainActor`, `nonisolated`), restated on the extension
+    /// a patch wraps this in: a member of `nonisolated extension SomeActor` is not isolated to the actor, and the
+    /// replacement must not be either, or its type doesn't match the original's.
+    var container = ""
+}
+
+/// Modifiers a replacement keeps because they are part of the replaced declaration's type or how its body
+/// sees `self`: staticness, mutation, ownership, and isolation. `nonisolated` matters most: dropped, a
+/// replacement of an actor's `nonisolated func` is isolated to the actor (`(isolated A) -> …`) and the compiler
+/// can't find what it replaces; dropped on a computed property it compiles, but the body may then read the
+/// actor's state from outside the actor. Kept with its argument (`nonisolated(nonsending)`).
+let replacementModifiers: Set<String> = ["static", "class", "mutating", "nonmutating", "nonisolated", "consuming", "borrowing", "__consuming"]
+
+func kept(_ modifiers: DeclModifierListSyntax, _ names: Set<String> = replacementModifiers) -> String {
+    modifiers.filter { names.contains($0.name.text) }.map(\.trimmedDescription).joined(separator: " ")
+}
+
+/// What an extension says about its members' isolation and availability, as it should open the patch's extension.
+func containerDecoration(of decl: Syntax) -> String {
+    guard let extension_ = decl.as(ExtensionDeclSyntax.self) else { return "" }
+    let attributes = extension_.attributes.trimmedDescription
+    let isolation = kept(extension_.modifiers, ["nonisolated"])
+    return [attributes, isolation].filter { !$0.isEmpty }.joined(separator: " ")
 }
 
 func decorations(_ attributes: AttributeListSyntax, _ modifiers: DeclModifierListSyntax) -> String {
@@ -229,7 +252,7 @@ func header(of decl: Syntax) -> String {
     return tokens(decl)
 }
 
-func walk(items: [Syntax], path: String, into index: inout Index) {
+func walk(items: [Syntax], path: String, container: String = "", into index: inout Index) {
     var ordinal: [String: Int] = [:]
     for item in items {
         func qualified(_ name: String) -> String { path.isEmpty ? name : "\(path).\(name)" }
@@ -243,7 +266,8 @@ func walk(items: [Syntax], path: String, into index: inout Index) {
             }
             let key = "\(path)|func|\(selector)|\(normalizedSignature(function))"
             index.callables[key] = Callable(kind: .function, path: path, selector: selector, key: key,
-                                            bodyTokens: tokens(body), decorations: decorations(function.attributes, function.modifiers), node: item)
+                                            bodyTokens: tokens(body), decorations: decorations(function.attributes, function.modifiers), node: item,
+                                            container: container)
             index.order.append(key)
             continue
         }
@@ -256,7 +280,8 @@ func walk(items: [Syntax], path: String, into index: inout Index) {
                 if let block = binding.accessorBlock, isComputed(block), binding.typeAnnotation != nil, variable.bindings.count == 1 {
                     let key = "\(path)|var|\(name)|\(isStatic(variable.modifiers) ? "static" : "")|\(tokens(binding.typeAnnotation!))"
                     index.callables[key] = Callable(kind: .computedProperty, path: path, selector: name, key: key,
-                                                    bodyTokens: tokens(block), decorations: decorations(variable.attributes, variable.modifiers), node: item)
+                                                    bodyTokens: tokens(block), decorations: decorations(variable.attributes, variable.modifiers), node: item,
+                                                    container: container)
                     index.order.append(key)
                 } else {
                     // Stored (with or without observers): its layout and initial value are fixed at build time.
@@ -286,7 +311,7 @@ func walk(items: [Syntax], path: String, into index: inout Index) {
             index.parents[id] = path
             // Each extension of a type is walked under the same path text, so a
             // method that moves between two extensions of one type is a new declaration.
-            walk(items: inner, path: qualified(name), into: &index)
+            walk(items: inner, path: qualified(name), container: containerDecoration(of: item), into: &index)
             continue
         }
         if item.is(ImportDeclSyntax.self) { continue }
@@ -343,12 +368,10 @@ func hasOpaqueResult(_ callable: Callable) -> Bool {
 func replacementText(for callable: Callable, number: Int, tag: String) -> String? {
     let name = replacementName(number: number, tag: tag)
     if let function = callable.node.as(FunctionDeclSyntax.self), let body = function.body {
-        let kept = function.modifiers.filter { ["static", "class", "mutating", "nonmutating"].contains($0.name.text) }
-            .map { $0.name.text }
         // `class func` in an extension of a class is fine; `final`/`override`/access control are dropped.
         let attributes = function.attributes.description
         var text = attributes + "\n@_dynamicReplacement(for: \(callable.selector))\n"
-        text += kept.joined(separator: " ") + " func \(name)"
+        text += kept(function.modifiers) + " func \(name)"
         text += function.genericParameterClause?.description ?? ""
         text += function.signature.description
         text += function.genericWhereClause?.description ?? ""
@@ -357,16 +380,15 @@ func replacementText(for callable: Callable, number: Int, tag: String) -> String
     }
     if let variable = callable.node.as(VariableDeclSyntax.self), let binding = variable.bindings.first,
        let type = binding.typeAnnotation, let block = binding.accessorBlock {
-        let kept = variable.modifiers.filter { ["static", "class"].contains($0.name.text) }.map { $0.name.text }
         return variable.attributes.description
             + "\n@_dynamicReplacement(for: \(callable.selector))\n"
-            + kept.joined(separator: " ") + " var \(name)\(type.description)\(block.description)"
+            + kept(variable.modifiers, ["static", "class", "nonisolated"]) + " var \(name)\(type.description)\(block.description)"
     }
     return nil
 }
 
-func wrapped(_ body: String, in path: String) -> String {
-    path.isEmpty ? body : "extension \(path) {\n\(body)\n}"
+func wrapped(_ body: String, in path: String, as container: String = "") -> String {
+    path.isEmpty ? body : (container.isEmpty ? "" : container + " ") + "extension \(path) {\n\(body)\n}"
 }
 
 /// The text of a type-level declaration copied as it is, under its path.
@@ -648,19 +670,19 @@ func emitLetReplacement(_ carry: Carry) {
 func emitReplacement(_ callable: Callable, previous: Callable?, label: String) {
     number += 1
     guard let text = replacementText(for: callable, number: number, tag: tag) else { return }
-    body += wrapped(text, in: callable.path) + "\n\n"
+    body += wrapped(text, in: callable.path, as: callable.container) + "\n\n"
     if let previous, hasOpaqueResult(callable), let was = replacementText(for: previous, number: number, tag: tag) {
-        checkBody += wrapped(was, in: callable.path) + "\n\n"
+        checkBody += wrapped(was, in: callable.path, as: callable.container) + "\n\n"
         report.opaqueChecks.append(.init(decl: label, name: replacementName(number: number, tag: tag)))
     } else {
-        checkBody += wrapped(text, in: callable.path) + "\n\n"
+        checkBody += wrapped(text, in: callable.path, as: callable.container) + "\n\n"
     }
     report.patched.append(label)
 }
 
-func emitCopy(_ text: String, in path: String) {
-    body += wrapped(text, in: path) + "\n\n"
-    checkBody += wrapped(text, in: path) + "\n\n"
+func emitCopy(_ text: String, in path: String, as container: String = "") {
+    body += wrapped(text, in: path, as: container) + "\n\n"
+    checkBody += wrapped(text, in: path, as: container) + "\n\n"
 }
 
 // What a patch can't carry: any non-callable thing that differs.
@@ -755,7 +777,7 @@ for key in new.order {
             }
             emitReplacement(callable, previous: nil, label: name)
         } else if built.types[callable.path] != nil || callable.path.isEmpty {
-            emitCopy(callable.node.description, in: callable.path)
+            emitCopy(callable.node.description, in: callable.path, as: callable.container)
             report.added.append(name)
             report.defines.append("C:" + key)
         }
@@ -787,7 +809,7 @@ for key in new.order {
             report.unpatchable.append(.init(decl: name, reason: "its type is not declared in this file"))
             continue
         }
-        emitCopy(callable.node.description, in: callable.path)
+        emitCopy(callable.node.description, in: callable.path, as: callable.container)
         report.added.append(name)
         report.defines.append("C:" + key)
         if oldSelectors[callable.path]?.contains(callable.selector) == true {

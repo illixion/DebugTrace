@@ -632,6 +632,56 @@ class RewriterTests(unittest.TestCase):
             checked = handle.read()
         self.assertIn(f"var {check['name']}: some P {{ A() }}", checked)
 
+    ISOLATED = """actor Library {
+    var count = 1
+    nonisolated func stream(from start: Double) -> Int? { nil }
+    nonisolated var title: String { "a" }
+    nonisolated(nonsending) func later() async -> Int { 1 }
+    func counted() -> Int { count }
+}
+nonisolated extension Library {
+    func outside() -> Int { 1 }
+}
+@MainActor final class Model {
+    nonisolated func ping() -> String { "p" }
+    func pong() -> String { "q" }
+}
+"""
+
+    def test_a_replacement_keeps_the_isolation_it_replaces(self):
+        # Hypnos (2026-11-04): an actor's `nonisolated func` came out actor-isolated, and the compiler
+        # couldn't find what it replaced ("of type '(isolated JellyfinLibrary) -> …'").
+        new = self.ISOLATED
+        for old, changed in (("{ nil }", "{ 2 }"), ('{ "a" }', '{ "b" }'), ("async -> Int { 1 }", "async -> Int { 2 }"),
+                             ("{ count }", "{ count + 1 }"), ("outside() -> Int { 1 }", "outside() -> Int { 2 }"),
+                             ('{ "p" }', '{ "P" }'), ('{ "q" }', '{ "Q" }')):
+            new = new.replace(old, changed)
+        report, patch = self.run_rewriter(new, old=self.ISOLATED)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertEqual(len(report["patched"]), 7, report)
+        import re
+        def replacement(selector):
+            match = re.search(r"@_dynamicReplacement\(for: " + re.escape(selector) + r"\)\n([^{]*)", patch)
+            self.assertIsNotNone(match, (selector, patch))
+            return match.group(1)
+        self.assertTrue(replacement("stream(from:)").startswith("nonisolated func"))
+        self.assertTrue(replacement("title").startswith("nonisolated var"))
+        self.assertTrue(replacement("later()").startswith("nonisolated(nonsending) func"))
+        self.assertTrue(replacement("ping()").startswith("nonisolated func"))
+        # The isolated ones stay isolated, as they were.
+        self.assertNotIn("nonisolated", replacement("counted()"))
+        self.assertNotIn("nonisolated", replacement("pong()"))
+        # A member of a `nonisolated extension` is wrapped in one.
+        self.assertNotIn("nonisolated", replacement("outside()"))
+        self.assertRegex(patch, r"nonisolated extension Library \{\s*@_dynamicReplacement\(for: outside\(\)\)")
+        self.assertEqual(patch.count("nonisolated extension"), 1)
+
+    def test_a_method_added_to_an_isolated_extension_keeps_its_isolation(self):
+        old = "final class Plain {}\n@MainActor extension Plain {\n    func one() -> Int { 1 }\n}\n"
+        report, patch = self.run_rewriter(old.replace("func one()", "func two() -> Int { 2 }\n    func one()"), old=old)
+        self.assertEqual(report["added"], ["Plain.two()"])
+        self.assertRegex(patch, r"@MainActor extension Plain \{\s*func two\(\)")
+
     def test_an_added_member_does_not_renumber_the_initializers(self):
         report, _ = self.run_rewriter(OLD.replace("var base = 1", "var base = 1\n    var extra = 3"))
         self.assertEqual([p["decl"] for p in report["unpatchable"]], ["Thing.var extra"])

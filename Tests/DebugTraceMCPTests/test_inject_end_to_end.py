@@ -56,6 +56,24 @@ struct Screen: Drawable {
 func render<T: Drawable>(_ view: T) -> String { "\\(T.Body.self): \\(view.draw())" }
 """
 
+# Isolation a replacement must keep (Hypnos, 2026-11-04): an actor's `nonisolated func` was replaced by an
+# actor-isolated one, and the patch failed with "replaced function … of type '(isolated JellyfinLibrary) -> …'
+# could not be found". The isolated members must keep working too.
+ISOLATION = """actor Library {
+    var count = 1
+    nonisolated func stream(from start: Double) -> String { "stream v1" }
+    nonisolated var title: String { "title v1" }
+    func counted() -> String { "counted v1" }
+}
+nonisolated extension Library {
+    func outside() -> String { "outside v1" }
+}
+@MainActor final class Model {
+    nonisolated func ping() -> String { "ping v1" }
+    func pong() -> String { "pong v1" }
+}
+"""
+
 MAIN = """import Foundation
 setvbuf(stdout, nil, _IOLBF, 0)
 // One command per line: `load PATH` dlopens a patch (and runs its entry, as _inject does), `call` runs app code.
@@ -72,6 +90,10 @@ while let line = readLine() {
         } else {
             print("LOADED")
         }
+    } else if line == "isolation" {
+        let library = Library(), model = Model()
+        let counted = await library.counted()
+        print("ISO " + [library.stream(from: 0), library.title, library.outside(), counted, model.ping(), model.pong()].joined(separator: " "))
     } else if line == "draw" {
         print("DRAW " + render(Screen()))
     } else if line == "call" {
@@ -81,7 +103,8 @@ while let line = readLine() {
 }
 """
 
-ORIGINALS = {"ContentView.swift": CONTENT_VIEW, "VisionWindows.swift": VISION_WINDOWS, "Views.swift": VIEWS, "main.swift": MAIN}
+ORIGINALS = {"ContentView.swift": CONTENT_VIEW, "VisionWindows.swift": VISION_WINDOWS, "Views.swift": VIEWS, "Isolation.swift": ISOLATION,
+             "main.swift": MAIN}
 
 
 @unittest.skipUnless(shutil.which("xcrun"), "needs Xcode's toolchain")
@@ -310,6 +333,16 @@ class CrossPatchEndToEnd(unittest.TestCase):
             self.assertEqual(len(self.loaded), loaded)
             self.edit("Views.swift", new, "{ Tagged(id: 8) }")
         self.assertEqual(self.send("draw"), "DRAW Tagged: Tagged(8)")
+
+    def test_10_nonisolated_members_of_an_actor_and_a_main_actor_class_keep_their_isolation(self):
+        self.assertEqual(self.send("isolation"), "ISO stream v1 title v1 outside v1 counted v1 ping v1 pong v1")
+        for name in ("stream", "title", "outside", "counted", "ping", "pong"):
+            self.edit("Isolation.swift", f'"{name} v1"', f'"{name} v2"')
+        failed, body = self.inject(files=["App/Isolation.swift"])
+        self.assertFalse(failed, body)
+        self.assertEqual(sorted(body["patched"]), sorted("App/Isolation.swift: " + name for name in (
+            "Library.stream(from:)", "Library.title", "Library.outside()", "Library.counted()", "Model.ping()", "Model.pong()")))
+        self.assertEqual(self.send("isolation"), "ISO stream v2 title v2 outside v2 counted v2 ping v2 pong v2")
 
 
 SWIFTUI_PANEL = """import SwiftUI
