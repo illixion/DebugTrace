@@ -83,14 +83,16 @@ class InjectToolTests(unittest.TestCase):
     """The agent-facing tool, with the helper and the app replaced."""
 
     def setUp(self):
-        self._saved = (mcp.resolve, mcp.verified, mcp.request, mcp.run_inject_tool, mcp.app_call)
+        self._saved = (mcp.resolve, mcp.verified, mcp.request, mcp.run_inject_tool, mcp.app_call, mcp.apparition_cli)
         self.addCleanup(self.restore)
+        # Never the real command line: it would rebuild, relaunch or patch a real app.
+        mcp.apparition_cli = lambda: None
         self.helper_calls, self.app_calls = [], []
         mcp.resolve = lambda app: {"appName": "Game", "injectDir": "/proj/build/inject", "projectRoot": "/proj"}
         mcp.verified = lambda session: session
 
     def restore(self):
-        mcp.resolve, mcp.verified, mcp.request, mcp.run_inject_tool, mcp.app_call = self._saved
+        mcp.resolve, mcp.verified, mcp.request, mcp.run_inject_tool, mcp.app_call, mcp.apparition_cli = self._saved
 
     def wire(self, patches, plan, load_reply=None):
         def helper(session, *command):
@@ -116,6 +118,59 @@ class InjectToolTests(unittest.TestCase):
         result, _ = self.call({})
         self.assertTrue(result["isError"])
         self.assertIn("--inject", result["content"][0]["text"])
+
+    def fake_cli(self, stdout, record):
+        """An executable standing in for `apparition inject`: records its argv, prints `stdout`."""
+        path = os.path.join(tempfile.mkdtemp(), "apparition")
+        self.addCleanup(shutil.rmtree, os.path.dirname(path), True)
+        with open(path, "w") as handle:
+            handle.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > " + record + "\n"
+                         "echo 'building…' >&2\nprintf '%s\\n' " + json.dumps(stdout).replace("'", "") + "\n")
+        os.chmod(path, 0o755)
+        return path
+
+    def test_an_app_that_is_not_running_is_handed_to_apparition(self):
+        def gone(app):
+            raise mcp.ToolError("no app is running with its debug server", "launch one", "not-running")
+        mcp.resolve = gone
+        record = os.path.join(tempfile.mkdtemp(), "argv")
+        reply = {"content": [{"type": "text", "text": "{\"ok\": true, \"relaunched\": true}"}]}
+        cli = self.fake_cli(json.dumps(reply), record)
+        mcp.apparition_cli = lambda: cli
+        result, body = self.call({"app": "Game@AVP", "files": ["A.swift"], "run": "return 1", "allowViewTypeChange": True})
+        self.assertNotIn("isError", result)
+        self.assertTrue(body["relaunched"])
+        with open(record) as handle:
+            self.assertEqual(handle.read().split("\n")[:-1], ["inject", "Game@AVP", "--file", "A.swift", "--run", "return 1",
+                                                              "--allow-view-type-change"])
+
+    def test_a_failed_hand_off_shows_why(self):
+        def gone(app):
+            raise mcp.ToolError("no app is running with its debug server", "launch one", "not-running")
+        mcp.resolve = gone
+        mcp.apparition_cli = lambda: self.fake_cli("not json", os.devnull)
+        result, _ = self.call({})
+        self.assertTrue(result["isError"])
+        self.assertIn("could not recover", result["content"][0]["text"])
+        self.assertIn("building…", result["content"][0]["text"])
+
+    def test_no_hand_off_from_inside_apparition(self):
+        def gone(app):
+            raise mcp.ToolError("no app is running with its debug server", "launch one", "not-running")
+        mcp.resolve = gone
+        mcp.apparition_cli = lambda: self.fail("handed off from inside apparition inject")
+        os.environ["DEBUGTRACE_NO_DELEGATE"] = "1"
+        self.addCleanup(os.environ.pop, "DEBUGTRACE_NO_DELEGATE", None)
+        result, _ = self.call({})
+        self.assertTrue(result["isError"])
+
+    def test_an_ambiguous_app_is_not_handed_off(self):
+        def several(app):
+            raise mcp.ToolError("2 apps are running (A, B)", "pass `app` with one of those names")
+        mcp.resolve = several
+        mcp.apparition_cli = lambda: self.fail("handed off an ambiguous call")
+        result, _ = self.call({})
+        self.assertTrue(result["isError"])
 
     def test_a_relaunched_app_resets_the_live_sources_first(self):
         self.wire([], {"ok": True, "changed": [], "note": "nothing"})

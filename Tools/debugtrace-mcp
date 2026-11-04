@@ -85,9 +85,10 @@ INSTRUCTIONS = (
     "- A view looks broken: call `_screenshot` (a PNG of a window) and `_screen` (the text and layout of what "
     "is on screen). Each asks the person at the device unless they chose Allow for 15 Minutes; they show "
     "whatever is on screen, so use them when needed, not to poll.\n"
-    "- Change code without a rebuild: edit the Swift file, then `inject` (needs a launch with "
-    "`build-and-sign --run --mcp --inject`; no need to ask the user in chat first, the device's own "
-    "\"Allow code changes?\" prompt is the check). Call it rather than predicting an edit can't go live "
+    "- Change code without a rebuild: edit the Swift file, then `inject`. If the app isn't running a build "
+    "launched with `build-and-sign --run --mcp --inject`, `inject` rebuilds it that way and relaunches it first "
+    "(the edits are then built in and its state starts over), so just call it. No need to ask the user in chat "
+    "first, the device's own \"Allow code changes?\" prompt is the check. Call it rather than predicting an edit can't go live "
     "(a refused call applies nothing and says what to do instead), and read `warnings` in the reply: an edit "
     "can be accepted yet change nothing. What a patch adds stays reachable from later patches and `run`. A change to a SwiftUI "
     "view's structure (a modifier added or removed) is refused unless a `.rebuildsOnPatch()` covers that view; values patch freely. "
@@ -136,7 +137,7 @@ TOOLS = [
     },
     {
         "name": "inject",
-        "description": "For an Apparition backend build, only declared native entry boundaries are replaceable, and Apparition must be attached (apparition inject handles this). Existing layout changes still need a rebuild; new type generations can be added with their caller boundary. For the default dynamic backend: Change the running app's code without rebuilding. Edit the Swift source file normally, then call this with no arguments: it finds the files that changed since the last injection, replaces the changed function and computed-property bodies in the live process, adds new methods, and reports what it did and how long it took (usually a few seconds). The app keeps its state. Needs an app launched with `build-and-sign --run --mcp --inject` (it embeds the patch runtime; the app needs no change). The device asks the person to allow every patch (each `inject` call, `run` included) unless they chose Allow for 15 Minutes, which stops it asking for 15 minutes; if the reply says it is waiting, ask them to tap Allow, then call again. A patch cannot change a type's header (inheritance, generics), add an instance stored property, or change an initializer or protocol requirement: the reply lists each refusal with what to do instead, and nothing is applied. Most type changes still go live: new types (top-level or nested), `static let`s and typed `let name: T = value` constants are carried, and to change what a type is, leave it, write the new one as a new type and patch its caller. What an earlier patch added (a method, a static, a type) stays part of the app: later patches of any file and `run` use it, change its body, make a static computed or remove it, and it keeps one storage. A SwiftUI view's structure is a type: adding or removing a modifier, or changing which views a branch or toolbar holds, is refused, because the app crashes when SwiftUI later reattaches the old view (a tab switch); values (text, colors, numbers, conditions) patch freely. Under a `.rebuildsOnPatch()` that covers the view, retry with `allowViewTypeChange: true`. Rebuild only when that is not possible. Read `warnings` in the reply: an edit can be accepted yet change nothing (a reordered enum, an added `@MainActor` or `final`, a new signature whose old callers are untouched). Don't decide beforehand that an edit can't go live (a new property, a changed type): call `inject`, since a refused call applies nothing and says what to do instead. With no `files` it diffs every changed source file, including ones another agent edited in a shared package, and a refusal in any of them blocks the rest: pass `files` with just yours. Code inside #if is fine: each #if is evaluated with the flags the app was built with, and only the branch it runs is patched. Optional `run` is a Swift function body (it must `return` a value) evaluated on the main actor afterwards, with the app's code in scope, private members and what patches added included; its result comes back as `output`. Code you edit stays edited on disk, so the next normal build has the change too.",
+        "description": "For an Apparition backend build, only declared native entry boundaries are replaceable, and Apparition attaches as its debugger for the call (done for you). Existing layout changes still need a rebuild; new type generations can be added with their caller boundary. For the default dynamic backend: Change the running app's code without rebuilding. Edit the Swift source file normally, then call this with no arguments: it finds the files that changed since the last injection, replaces the changed function and computed-property bodies in the live process, adds new methods, and reports what it did and how long it took (usually a few seconds). The app keeps its state. Needs an app launched with `build-and-sign --run --mcp --inject` (it embeds the patch runtime; the app needs no change): if the app isn't running one, this rebuilds it that way from its last launch (same repo, device and platform) and relaunches it, which builds your edits in and starts the app's state over, then runs `run` if given; the reply says `relaunched`. Takes as long as a build then. The device asks the person to allow every patch (each `inject` call, `run` included) unless they chose Allow for 15 Minutes, which stops it asking for 15 minutes; if the reply says it is waiting, ask them to tap Allow, then call again. A patch cannot change a type's header (inheritance, generics), add an instance stored property, or change an initializer or protocol requirement: the reply lists each refusal with what to do instead, and nothing is applied. Most type changes still go live: new types (top-level or nested), `static let`s and typed `let name: T = value` constants are carried, and to change what a type is, leave it, write the new one as a new type and patch its caller. What an earlier patch added (a method, a static, a type) stays part of the app: later patches of any file and `run` use it, change its body, make a static computed or remove it, and it keeps one storage. A SwiftUI view's structure is a type: adding or removing a modifier, or changing which views a branch or toolbar holds, is refused, because the app crashes when SwiftUI later reattaches the old view (a tab switch); values (text, colors, numbers, conditions) patch freely. Under a `.rebuildsOnPatch()` that covers the view, retry with `allowViewTypeChange: true`. Rebuild only when that is not possible. Read `warnings` in the reply: an edit can be accepted yet change nothing (a reordered enum, an added `@MainActor` or `final`, a new signature whose old callers are untouched). Don't decide beforehand that an edit can't go live (a new property, a changed type): call `inject`, since a refused call applies nothing and says what to do instead. With no `files` it diffs every changed source file, including ones another agent edited in a shared package, and a refusal in any of them blocks the rest: pass `files` with just yours. Code inside #if is fine: each #if is evaluated with the flags the app was built with, and only the branch it runs is patched. Optional `run` is a Swift function body (it must `return` a value) evaluated on the main actor afterwards, with the app's code in scope, private members and what patches added included; its result comes back as `output`. Code you edit stays edited on disk, so the next normal build has the change too.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -203,10 +204,13 @@ TOOLS = [
 class ToolError(Exception):
     """A failure the model should see, with what to do about it."""
 
-    def __init__(self, message, hint=None):
+    def __init__(self, message, hint=None, reason=None):
         super().__init__(message)
         self.message = message
         self.hint = hint
+        # Why, for `inject`: "not-running" and "not-patchable" are cured by a rebuild and relaunch,
+        # "needs-debugger" by Apparition attaching. `apparition inject` does both.
+        self.reason = reason
 
     def text(self):
         return self.message + (f"\nhint: {self.hint}" if self.hint else "")
@@ -508,15 +512,15 @@ def describe(session):
                 backend = json.load(modules).get("backend", "dynamic")
             described["inject"]["backend"] = backend
             if backend == "apparition":
-                described["inject"]["note"] = "native entry boundaries; use apparition inject on the build Mac, or attach Apparition JIT before MCP inject"
+                described["inject"]["note"] = "native entry boundaries; `inject` attaches Apparition as its debugger for each patch"
         except (OSError, ValueError):
             pass
     elif session.get("source") == "bonjour":
         described["inject"] = {"ready": "unknown", "note": "attached without a launch record; `inject` finds out when called, "
-                                                           "or relaunch with `build-and-sign --run --mcp --inject`"}
+                                                           "and rebuilds and relaunches it with --inject if it has to"}
     else:
-        described["inject"] = {"ready": False, "note": "not launched with --inject; `inject` needs "
-                                                       "`build-and-sign --run --mcp --inject` from the app's repo"}
+        described["inject"] = {"ready": False, "note": "not launched with --inject; `inject` rebuilds it with --inject "
+                                                       "and relaunches it first (its state starts over)"}
     return described
 
 
@@ -526,7 +530,7 @@ def resolve(app):
         if not sessions:
             raise ToolError("no app is running with its debug server",
                             "open a dev build signed by build-and-sign on a device on this network, or launch one "
-                            "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`")
+                            "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`", "not-running")
         if len(sessions) == 1:
             return sessions[0]
         names = ", ".join(s.get("appName") or s.get("bundleId") for s in sessions)
@@ -566,7 +570,7 @@ def resolve(app):
                 sessions = [recorded[-1]]
             else:
                 raise ToolError(f"no running app is on a device named '{device}'",
-                                f"devices with apps running: {', '.join(devices) or 'none'}")
+                                f"devices with apps running: {', '.join(devices) or 'none'}", "not-running")
         else:
             sessions = on_device
         # Bonjour may see other apps on this device but omit this target. Use
@@ -587,7 +591,7 @@ def resolve(app):
     elif not sessions:
         raise ToolError("no app is running with its debug server",
                         "open a dev build signed by build-and-sign on a device on this network, or launch one "
-                        "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`")
+                        "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`", "not-running")
 
     def keys(session):
         bundle = (session.get("bundleId") or "").lower()
@@ -606,7 +610,7 @@ def resolve(app):
             raise ToolError(f"'{app}' is running on several devices ({', '.join(devices)})",
                             "add the device: " + " or ".join(f"{bundle}@{d}" for d in devices))
         raise ToolError(f"'{app}' matches several running apps ({names})", "pass the full bundle id")
-    raise ToolError(f"no running app matches '{app}'", f"running now: {names}; call `apps` for details")
+    raise ToolError(f"no running app matches '{app}'", f"running now: {names}; call `apps` for details", "not-running")
 
 
 # MARK: HTTP
@@ -629,7 +633,8 @@ def signed_authorization(session, value, method, path, body):
             nonce = json.loads(response.read())["nonce"]
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as error:
         raise ToolError(f"{session.get('appName')} gave no challenge at {session['url']}: {getattr(error, 'reason', error)}",
-                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`")
+                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`",
+                        "not-running")
     return f"DebugTrace-HMAC nonce={nonce}, mac={request_proof(value, nonce, method, path, body)}"
 
 
@@ -655,7 +660,8 @@ def request(session, path, body=None):
         return error.code, error.headers.get("Content-Type", ""), error.read()
     except (urllib.error.URLError, OSError) as error:
         raise ToolError(f"{session.get('appName')} did not answer at {session['url']}: {getattr(error, 'reason', error)}",
-                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`")
+                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`",
+                        "not-running")
 
 
 _verified = set()
@@ -677,7 +683,7 @@ def verified(session):
                         "the build on the device is not the one the ledger describes; reinstall it with build-and-sign")
     if bundle and bundle != session.get("bundleId"):
         raise ToolError(f"{session['url']} is now served by {bundle}, not {session.get('bundleId')}",
-                        "relaunch the app with `build-and-sign --run --mcp` to refresh its session")
+                        "relaunch the app with `build-and-sign --run --mcp` to refresh its session", "not-running")
     _verified.add(key)
     return session
 
@@ -841,11 +847,84 @@ def commit_plan(session, directory, plan):
 
 
 def tool_inject(arguments):
+    """Patches directly when it can. When the app isn't running a patchable build, or its backend needs
+    a debugger attached, hands the whole call to `apparition inject`, which relaunches or attaches
+    and then patches through this same tool (with DEBUGTRACE_NO_DELEGATE set, so it can't loop)."""
+    try:
+        return inject_direct(arguments)
+    except ToolError as error:
+        if error.reason not in DELEGATED_REASONS or os.environ.get("DEBUGTRACE_NO_DELEGATE"):
+            raise
+        cli = apparition_cli()
+        if not cli:
+            error.hint = (error.hint or "") + ("; with Apparition's command line installed (`apparition link`), "
+                                               "`inject` would have rebuilt, relaunched or attached for you")
+            raise
+        return delegate_inject(cli, arguments, error)
+
+
+DELEGATED_REASONS = ("not-running", "not-patchable", "needs-debugger")
+DELEGATE_TIMEOUT_SECONDS = 1800
+_apparition_cli = []
+
+
+def apparition_cli():
+    """An Apparition command line whose `inject` relaunches and attaches by itself (it has --no-launch):
+    $APPARITION_CLI, the installed one, then a build of the checkout."""
+    if _apparition_cli:
+        return _apparition_cli[0]
+    for candidate in (os.environ.get("APPARITION_CLI"), os.path.expanduser("~/.local/bin/apparition"),
+                      os.path.expanduser("~/Projects/Apparition/target/release/apparition"),
+                      os.path.expanduser("~/Projects/Apparition/target/debug/apparition")):
+        if not candidate or not os.access(candidate, os.X_OK):
+            continue
+        try:
+            usage = subprocess.run([candidate, "inject", "--help"], capture_output=True, text=True, timeout=10).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if "--no-launch" in usage:
+            _apparition_cli.append(candidate)
+            return candidate
+    _apparition_cli.append(None)
+    return None
+
+
+def delegate_inject(cli, arguments, cause):
+    command = [cli, "inject"]
+    if arguments.get("app"):
+        command.append(arguments["app"])
+    files = arguments.get("files") or []
+    for name in [files] if isinstance(files, str) else files:
+        command += ["--file", name]
+    if arguments.get("run"):
+        command += ["--run", arguments["run"]]
+    if arguments.get("allowViewTypeChange") is True:
+        command.append("--allow-view-type-change")
+    try:
+        # The agent's working directory is the app's repo when no launch record names one.
+        done = subprocess.run(command, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=DELEGATE_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"rebuilding or relaunching for `inject` took over {DELEGATE_TIMEOUT_SECONDS // 60} minutes and was stopped",
+                        f"run `{' '.join(command[1:])}` with Apparition's command line yourself to see where it stops")
+    except OSError as error:
+        raise ToolError(f"could not run Apparition's command line: {error}", f"expected at {cli}")
+    for line in reversed(done.stdout.strip().splitlines()):
+        try:
+            result = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(result, dict) and "content" in result:
+            return result
+    tail = "\n".join(done.stderr.strip().splitlines()[-40:])
+    return text_result(f"{cause.message}, and `apparition inject` could not recover:\n{tail}", is_error=True)
+
+
+def inject_direct(arguments):
     session = verified(resolve(arguments.get("app")))
     directory = session.get("injectDir")
     if not directory:
         raise ToolError(f"{session.get('appName')} was not launched for live patching",
-                        "rebuild and relaunch it with `build-and-sign --run --mcp --inject` from the app's repo")
+                        "rebuild and relaunch it with `build-and-sign --run --mcp --inject` from the app's repo", "not-patchable")
     # Serialize the source/patch ledger across MCP clients and one-shot CLI processes.
     if os.path.isdir(directory):
         import fcntl
@@ -884,7 +963,7 @@ def inject_session(arguments, session, directory):
             time.sleep(0.2)
             _, listed = app_call(session, "_patches", {})
         if not (listed.get("data") or {}).get("debuggerAttached"):
-            raise ToolError("the Apparition entry backend needs its debugger attached", "use apparition inject <bundle-id> --device <device> --file <path>, or run apparition jit <bundle-id> --attach first")
+            raise ToolError("the Apparition entry backend needs its debugger attached", "use apparition inject <bundle-id> --device <device> --file <path>, or run apparition jit <bundle-id> --attach first", "needs-debugger")
     if not (listed.get("data") or {}).get("patches"):
         run_inject_tool(session, "reset", "--dir", directory)
 
@@ -1167,13 +1246,14 @@ def main():
         parser.add_argument("--app", required=True)
         parser.add_argument("--file", action="append", default=[])
         parser.add_argument("--run")
+        parser.add_argument("--allow-view-type-change", action="store_true")
         args = parser.parse_args()
         try:
             if args.operation == "inject-status":
                 session = verified(resolve(args.app))
                 directory = session.get("injectDir")
                 if not directory:
-                    raise ToolError("this app has no captured live-patching build", "launch it with build-and-sign --run --mcp --inject")
+                    raise ToolError("this app has no captured live-patching build", "launch it with build-and-sign --run --mcp --inject", "not-patchable")
                 with open(os.path.join(directory, "modules.json")) as modules:
                     backend = json.load(modules).get("backend", "dynamic")
                 if backend not in ("dynamic", "apparition"):
@@ -1184,11 +1264,15 @@ def main():
                     raise ToolError("could not verify the running app", "allow the client on the device and retry")
                 print(json.dumps({"pid": (data.get("process") or {}).get("pid"), "backend": backend}))
                 return
-            result = tool_inject({"app": args.app, "files": args.file, "run": args.run})
+            result = inject_direct({"app": args.app, "files": args.file, "run": args.run,
+                                    "allowViewTypeChange": args.allow_view_type_change})
         except ToolError as error:
             result = text_result(error.text(), is_error=True)
+            if error.reason:
+                result["reason"] = error.reason
         except (OSError, ValueError):
             result = text_result("could not read the captured patching build; rebuild and launch with --inject", is_error=True)
+            result["reason"] = "not-patchable"
         print(json.dumps(result))
         sys.exit(1 if result.get("isError") else 0)
     if sys.argv[1:2] == ["discover"]:

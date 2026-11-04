@@ -15,6 +15,20 @@ inject                             the `apps` MCP tool: patches what changed sin
 inject {run: "return model.speed"} also evaluates a Swift function body afterwards, result in `output`
 ```
 
+**`inject` gets the app into a patchable state by itself.** When it can't patch directly, it hands the call
+to `apparition inject` on this Mac (Apparition's command line, found as `$APPARITION_CLI`, `~/.local/bin/apparition`
+or a build of the checkout), which:
+
+- **app not running, or running a build without `--inject`:** rebuilds it with `--inject` as its last launch
+  did (the launch record's repo, device, platform, backend and JIT) and relaunches it. The edits are then built
+  in, so nothing is left to patch, and the app's state starts over; the reply says `relaunched`. A `run` snippet
+  still runs against the new process. The launch needs the device reachable from this Mac (a headset worn).
+- **Apparition backend:** attaches as the app's debugger for the call, patches, detaches.
+
+So the first `build-and-sign --run --mcp --inject` above is optional: calling `inject` does it. With no `app`,
+it takes the latest app launched for live patching. Nothing else hands off: an ambiguous app name, a refused
+token or a refused patch comes back as before. The Store's patch route passes `--no-launch`: it never builds.
+
 Edit and inject as often as you like: **what a patch added is part of the running app from then on.** A later
 patch of any file, and a `run` snippet, can call a method an earlier patch added, read its statics, use and change
 the types it added, change those methods' bodies, turn its statics into computed properties, or remove them.
@@ -306,13 +320,15 @@ Edit the boundary's body, then on the build Mac:
 apparition inject com.example.app --device AVP --file Sources/Update.swift
 ```
 
-The CLI verifies the live DebugTrace session and PID, attaches Apparition, invokes the
+The CLI verifies the live DebugTrace session and PID (rebuilding and relaunching the
+app first if it isn't running a patchable build, unless `--no-launch`), attaches Apparition, invokes the
 same compile/sign/approval path as MCP `inject`, then detaches. `DEBUGTRACE_MCP` can
 name the installed `Tools/debugtrace-mcp`; otherwise the CLI uses
 `~/Projects/DebugTrace/Tools/debugtrace-mcp`. An ordinary dynamic build uses the same
 CLI command without debugger attachment. `--run` accepts the usual Swift snippet.
-For MCP directly, first run `apparition jit <bundle-id> --attach --device AVP`, then
-call `inject`; leave that debugger running until the call completes.
+MCP `inject` hands an Apparition-backend build to this command by itself. To patch through
+MCP with your own debugger instead, run `apparition jit <bundle-id> --attach --device AVP`
+first and leave it running until the call completes.
 
 The patch is still a development-signed dylib, loaded by dyld. This backend uses
 Apparition's debugger write access to redirect native entries; it does not implement
