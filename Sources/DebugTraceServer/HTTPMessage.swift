@@ -5,6 +5,8 @@ import Network
 /// response, so there is no keep-alive or pipelining to handle.
 struct HTTPRequest: Sendable {
     let method: String
+    /// The request target as sent (path and query, still encoded): what a signed request covers.
+    let target: String
     let path: String
     let query: [String: String]
     let headers: [String: String]
@@ -64,6 +66,7 @@ enum HTTPParser {
         }
         let path = components?.percentEncodedPath.removingPercentEncoding ?? target
         return .complete(HTTPRequest(method: String(requestLine[0]).uppercased(),
+                                     target: target,
                                      path: path.isEmpty ? "/" : path,
                                      query: query, headers: headers, body: Data(body)))
     }

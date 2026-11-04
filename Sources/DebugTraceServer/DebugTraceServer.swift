@@ -204,19 +204,63 @@ public final class DebugTraceServer {
     /// (`debugtrace-mcp` tries each ledger token). A build without a token
     /// advertises a bare record, which nobody can attach to anyway.
     nonisolated static func txtRecord(token: String?, nonce: String) -> [String: String] {
-        guard let token else { return ["txtvers": "2"] }
-        return ["txtvers": "2", "n": nonce, "t": advertisementTag(token: token, nonce: nonce)]
+        guard let token else { return ["txtvers": "3"] }
+        return ["txtvers": "3", "n": nonce, "t": advertisementTag(token: token, nonce: nonce)]
     }
 
-    /// base64url(HMAC-SHA256(token, "debugtrace-advert|" + nonce)), first 12
-    /// bytes. Truncated: it identifies, it doesn't authenticate.
+    /// base64url(HMAC-SHA256(token, "debugtrace-advert3|" + nonce)), first 12
+    /// bytes. Truncated: it identifies, it doesn't authenticate. The label
+    /// carries the protocol version (v2 used "debugtrace-advert|"), so a
+    /// record copied from this app can't be passed off as a v2 one: a client
+    /// that matches this label knows the app takes signed requests, and never
+    /// sends it the token itself (see `requestProof`).
     nonisolated static func advertisementTag(token: String, nonce: String) -> String {
-        let mac = HMAC<SHA256>.authenticationCode(for: Data("debugtrace-advert|\(nonce)".utf8),
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("debugtrace-advert3|\(nonce)".utf8),
                                                   using: SymmetricKey(data: Data(token.utf8)))
         return Data(mac.prefix(12)).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+
+    /// What a client sends instead of the token: base64url(HMAC-SHA256(token,
+    /// "debugtrace-request|" + nonce + "\n" + METHOD + "\n" + target + "\n" +
+    /// hex(SHA-256(body)))), in `Authorization: DebugTrace-HMAC nonce=<n>, mac=<m>`.
+    /// The nonce comes from `GET /_nonce`, is single use and expires after
+    /// `challengeLifetimeSeconds`. The token never crosses the network, so a
+    /// server that merely claims to be this app (a copied Bonjour record) gets
+    /// one signed request for itself and nothing it can reuse for another.
+    nonisolated static func requestProof(token: String, nonce: String, method: String, target: String, body: Data) -> String {
+        let digest = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+        let message = "debugtrace-request|\(nonce)\n\(method)\n\(target)\n\(digest)"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: Data(token.utf8)))
+        return Data(mac).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    nonisolated static let challengeLifetimeSeconds: Double = 30
+    nonisolated static let maxOutstandingChallenges = 256
+
+    /// Issued, unused challenge nonces and when each expires.
+    private var challenges: [String: Date] = [:]
+
+    private func issueChallenge() -> String {
+        let now = Date()
+        challenges = challenges.filter { $0.value > now }
+        if challenges.count >= Self.maxOutstandingChallenges, let oldest = challenges.min(by: { $0.value < $1.value })?.key {
+            challenges[oldest] = nil
+        }
+        let nonce = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+        challenges[nonce] = now.addingTimeInterval(Self.challengeLifetimeSeconds)
+        return nonce
+    }
+
+    /// True once per issued, unexpired nonce.
+    private func consumeChallenge(_ nonce: String) -> Bool {
+        guard let expires = challenges.removeValue(forKey: nonce) else { return false }
+        return expires > Date()
     }
 
     nonisolated static func randomNonce() -> String {
@@ -439,6 +483,12 @@ public final class DebugTraceServer {
             return (help(request), nil)
         }
 
+        // A challenge for a signed request: open, like help, and worth nothing
+        // without the token. A tokenless server has nothing to sign with.
+        if request.method == "GET", path == "/_nonce", token != nil {
+            return (jsonResponse(200, ["nonce": .string(issueChallenge()), "expiresIn": .int(Int(Self.challengeLifetimeSeconds))]), nil)
+        }
+
         if let failure = authenticate(request) {
             return (errorResponse(failure), nil)
         }
@@ -536,6 +586,29 @@ public final class DebugTraceServer {
 
     private func authenticate(_ request: HTTPRequest) -> DebugError? {
         guard let token else { return nil }
+        if let authorization = request.header("authorization"), authorization.lowercased().hasPrefix("debugtrace-hmac ") {
+            var fields: [String: String] = [:]
+            for part in authorization.dropFirst("debugtrace-hmac ".count).split(separator: ",") {
+                guard let equals = part.firstIndex(of: "=") else { continue }
+                fields[part[..<equals].trimmingCharacters(in: .whitespaces).lowercased()] =
+                    part[part.index(after: equals)...].trimmingCharacters(in: .whitespaces)
+            }
+            guard let nonce = fields["nonce"], let mac = fields["mac"] else {
+                return DebugError(.unauthenticated, "a signed request needs nonce and mac",
+                                  hint: "send Authorization: DebugTrace-HMAC nonce=<from GET /_nonce>, mac=<proof>")
+            }
+            // The nonce is spent by the attempt, right or wrong.
+            guard consumeChallenge(nonce) else {
+                return DebugError(.unauthenticated, "that nonce was not issued, was used already, or has expired",
+                                  hint: "fetch a fresh one with GET /_nonce for every request")
+            }
+            let expected = Self.requestProof(token: token, nonce: nonce, method: request.method, target: request.target, body: request.body)
+            guard Self.constantTimeEqual(mac, expected) else {
+                return DebugError(.unauthenticated, "wrong debug token",
+                                  hint: "tokens change with every build; fetch the one for the build now installed (see _help → app.build)")
+            }
+            return nil
+        }
         let presented: String? = {
             if let authorization = request.header("authorization"), authorization.lowercased().hasPrefix("bearer ") {
                 return String(authorization.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespaces)
@@ -544,7 +617,7 @@ public final class DebugTraceServer {
         }()
         guard let presented else {
             return DebugError(.unauthenticated, "this build requires its debug token",
-                              hint: "send Authorization: Bearer <token>; the token is per build — look it up in the app store server's ledger for this bundle id and build")
+                              hint: "send Authorization: Bearer <token>, or sign the request (GET /_nonce, then Authorization: DebugTrace-HMAC); the token is per build — look it up in the app store server's ledger for this bundle id and build")
         }
         guard Self.constantTimeEqual(presented, token) else {
             return DebugError(.unauthenticated, "wrong debug token",

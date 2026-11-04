@@ -89,6 +89,38 @@ import Testing
         #expect(one["endpoints"]?.arrayValue?.count == 1)
     }
 
+    /// A signed request: the token never travels, each nonce works once, and the proof covers
+    /// what was asked, so a copy of it can't be replayed for anything else.
+    @Test func aSignedRequestNeedsNoTokenOnTheWireAndWorksOnce() async throws {
+        let (server, client) = try await start()
+        defer { server.stop() }
+        func nonce() async throws -> String {
+            let (status, reply) = try await client.json("GET", "/_nonce", token: nil)
+            #expect(status == 200)
+            return try #require(reply["nonce"]?.stringValue)
+        }
+        func signed(_ method: String, _ target: String, body: String? = nil, nonce: String, token: String = "secret") async throws -> Int {
+            let proof = DebugTraceServer.requestProof(token: token, nonce: nonce, method: method, target: target, body: Data((body ?? "").utf8))
+            return try await client.request(method, target, json: body, token: nil,
+                                            headers: ["Authorization": "DebugTrace-HMAC nonce=\(nonce), mac=\(proof)"]).0
+        }
+        let first = try await nonce()
+        #expect(try await signed("GET", "/_info", nonce: first) == 200)
+        #expect(try await signed("GET", "/_info", nonce: first) == 401, "a nonce is spent by its first use")
+        #expect(try await signed("GET", "/_info", nonce: try await nonce(), token: "wrong") == 401)
+        #expect(try await signed("GET", "/_info", nonce: "ffffffffffffffffffffffffffffffff") == 401, "a nonce the server never issued")
+        // The body and the target are covered.
+        let n = try await nonce()
+        let proof = DebugTraceServer.requestProof(token: "secret", nonce: n, method: "POST", target: "/_call", body: Data(#"{"name":"position"}"#.utf8))
+        let tampered = try await client.request("POST", "/_call", json: #"{"name":"exit"}"#, token: nil,
+                                                headers: ["Authorization": "DebugTrace-HMAC nonce=\(n), mac=\(proof)"]).0
+        #expect(tampered == 401)
+        #expect(!exited.value)
+        #expect(try await signed("POST", "/_call", body: #"{"name":"position"}"#, nonce: try await nonce()) == 200)
+        // The bearer still works, for curl.
+        #expect(try await client.json("GET", "/_info", token: "secret").0 == 200)
+    }
+
     @Test func tokenIsRequired() async throws {
         let (server, client) = try await start()
         defer { server.stop() }

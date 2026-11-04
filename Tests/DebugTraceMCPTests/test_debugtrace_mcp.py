@@ -235,23 +235,35 @@ class Discovery(unittest.TestCase):
         self.assertEqual(service["txt"]["name"], 'say "hi"')
         self.assertEqual(service["txt"]["x"], "a=b")
 
-    def test_ledger_token_makes_a_service_attachable(self):
+    def signed_zone(self, token="tok", nonce="0011223344556677"):
+        return ('debugtrace-00112233._debugtrace._tcp SRV 0 0 8643 ixPhone.local.\n'
+                f'debugtrace-00112233._debugtrace._tcp TXT "txtvers=3" "n={nonce}" "t={mcp.advertisement_tag(token, nonce)}"')
+
+    def test_a_key_id_alone_is_never_sent_a_token(self):
+        # An old record names its keyId, which anything on the network can copy.
         self.ledger("k1", device="ixPhone", commandToken="tok")
         session, = mcp.discovered_sessions(mcp.parse_zone(ZONE))
+        self.assertFalse(session["attachable"])
+        self.assertNotIn("token", session)
+
+    def test_ledger_token_makes_a_service_attachable(self):
+        self.ledger("k1", device="ixPhone", commandToken="tok")
+        session, = mcp.discovered_sessions(mcp.parse_zone(self.signed_zone()))
         self.assertTrue(session["attachable"])
         self.assertEqual(session["token"], "tok")
         self.assertEqual(session["url"], "http://ixPhone.local:8643")
         self.assertEqual(session["device"], "ixPhone")
         self.assertNotIn("token", mcp.describe(session))
+        self.assertNotIn("proof", mcp.describe(session))
 
     def test_an_attachable_service_is_reached_at_its_tailnet_name_when_that_answers(self):
         # macOS refuses Python's LAN connections, so the `.local` host is the fallback.
         self.ledger("k1", device="ixPhone", commandToken="tok")
         self.answering = {("ixphone", 8643)}
-        session, = mcp.discovered_sessions(mcp.parse_zone(ZONE))
+        session, = mcp.discovered_sessions(mcp.parse_zone(self.signed_zone()))
         self.assertEqual(session["url"], "http://ixphone:8643")
         self.answering = {("ixphone", 9999)}
-        session, = mcp.discovered_sessions(mcp.parse_zone(ZONE))
+        session, = mcp.discovered_sessions(mcp.parse_zone(self.signed_zone()))
         self.assertEqual(session["url"], "http://ixPhone.local:8643")
 
     def test_an_unattachable_service_is_not_probed(self):
@@ -280,9 +292,10 @@ class Discovery(unittest.TestCase):
     def test_a_tagged_advertisement_is_recognised_only_by_the_ledger_holding_its_token(self):
         nonce = "0011223344556677"
         # The pair DebugTraceServer's AttachTests pins too.
-        self.assertEqual(mcp.advertisement_tag("tok", nonce), "2q1z0OLi6fUaWdLY")
+        self.assertEqual(mcp.advertisement_tag("tok", nonce), "2N7A_4Gb9-GQ1mCG")
+        self.assertEqual(mcp.legacy_advertisement_tag("tok", nonce), "2q1z0OLi6fUaWdLY")
         zone = ('debugtrace-00112233._debugtrace._tcp SRV 0 0 8642 ixPhone.local.\n'
-                f'debugtrace-00112233._debugtrace._tcp TXT "txtvers=2" "n={nonce}" "t={mcp.advertisement_tag("tok", nonce)}"')
+                f'debugtrace-00112233._debugtrace._tcp TXT "txtvers=3" "n={nonce}" "t={mcp.advertisement_tag("tok", nonce)}"')
         session, = mcp.discovered_sessions(mcp.parse_zone(zone))
         self.assertFalse(session["attachable"])
         self.assertIsNone(session["bundleId"])
@@ -294,6 +307,17 @@ class Discovery(unittest.TestCase):
         self.assertEqual((session["appName"], session["bundleId"], session["build"], session["keyId"]),
                          ("SpatialHome", "pro.example.home", "abc1234", "k2"))
         self.assertEqual(session["token"], "tok")
+        self.assertTrue(session["proof"], "found by Bonjour: signed requests only")
+        # A build from before signed requests is named but not attached: its tag can be copied.
+        old = zone.replace("txtvers=3", "txtvers=2").replace(mcp.advertisement_tag("tok", nonce), mcp.legacy_advertisement_tag("tok", nonce))
+        session, = mcp.discovered_sessions(mcp.parse_zone(old))
+        self.assertFalse(session["attachable"])
+        self.assertNotIn("token", session)
+        self.assertIn("rebuild", session["reason"])
+
+    def test_a_request_proof_is_the_servers_vector(self):
+        proof = mcp.request_proof("tok", "00112233445566778899aabbccddeeff", "POST", "/_call", b'{"name":"_info"}')
+        self.assertEqual(proof, "XBj45-WJrouo1KLc21k4unl9KF-WTwtS1s7fo9YLj2o")
 
     def test_key_ids_cannot_escape_the_ledger(self):
         self.assertIsNone(mcp.ledger_record("../../etc/passwd"))

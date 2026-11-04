@@ -304,8 +304,22 @@ def ledger_record(key_id):
 def advertisement_tag(token, nonce):
     """The `t` a server with this token advertises for nonce `n`
     (DebugTraceServer.advertisementTag)."""
+    digest = hmac.new(token.encode(), f"debugtrace-advert3|{nonce}".encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest[:12]).decode().rstrip("=")
+
+
+def legacy_advertisement_tag(token, nonce):
+    """What builds from before signed requests advertised (`debugtrace-advert|`)."""
     digest = hmac.new(token.encode(), f"debugtrace-advert|{nonce}".encode(), hashlib.sha256).digest()
     return base64.urlsafe_b64encode(digest[:12]).decode().rstrip("=")
+
+
+def request_proof(token, nonce, method, target, body):
+    """The `mac` of an `Authorization: DebugTrace-HMAC nonce=<n>, mac=<mac>` request
+    (DebugTraceServer.requestProof). The token itself is never sent."""
+    message = f"debugtrace-request|{nonce}\n{method}\n{target}\n{hashlib.sha256(body).hexdigest()}"
+    digest = hmac.new(token.encode(), message.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
 
 def ledger_records():
@@ -324,15 +338,22 @@ def ledger_records():
 
 
 def recognise(txt, records):
-    """The ledger record behind an advertisement, or None. Current builds are
-    matched by their tag; builds from before it still name their keyId."""
+    """(ledger record, how it was matched). "signed": the tag of a build that takes signed
+    requests, which only the token's holder can make. "legacy": the tag of a build from before
+    them. "named": an old record that names its keyId. A copy of an advertisement is as good as
+    the original, so only "signed" is ever attached to: the token never goes to an address that
+    merely claims the build, and a signed request shows a copy nothing it can reuse."""
     nonce, tag = txt.get("n"), txt.get("t")
     if nonce and tag:
         for record in records:
             if hmac.compare_digest(advertisement_tag(record["commandToken"], nonce), tag):
-                return record
-        return None
-    return ledger_record(txt.get("keyId"))
+                return record, "signed"
+        for record in records:
+            if hmac.compare_digest(legacy_advertisement_tag(record["commandToken"], nonce), tag):
+                return record, "legacy"
+        return None, None
+    record = ledger_record(txt.get("keyId"))
+    return (record, "named") if record else (None, None)
 
 
 def reachable(host, port, timeout=1.0):
@@ -365,7 +386,9 @@ def discovered_sessions(services=None):
     records = ledger_records() if services else []
     for service in services:
         txt = service["txt"]
-        record = recognise(txt, records) or {}
+        record, matched = recognise(txt, records)
+        record = record or {}
+        attach = matched == "signed" and bool(record.get("commandToken"))
         device = record.get("device") or service["host"].removesuffix(".local")
         project = os.path.basename(record.get("project") or "")
         session = {
@@ -376,15 +399,21 @@ def discovered_sessions(services=None):
             "device": device, "startedAt": None, "source": "bonjour",
         }
         # Probed only for an app this Mac can attach to: nobody calls the others.
-        session["url"] = (bonjour_url(service, device) if record.get("commandToken")
+        session["url"] = (bonjour_url(service, device) if attach
                           else f"http://{service['host']}:{service['port']}")
-        if record.get("commandToken"):
+        if attach:
             session["token"] = record["commandToken"]
+            session["proof"] = True
             session["attachable"] = True
         else:
             session["attachable"] = False
-            session["reason"] = ("built on another Mac, or before per-build tokens: not in this Mac's key ledger"
-                                 if not record else "this build has no command token; rebuild it with build-and-sign")
+            if not record:
+                session["reason"] = "built on another Mac, or before per-build tokens: not in this Mac's key ledger"
+            elif not record.get("commandToken"):
+                session["reason"] = "this build has no command token; rebuild it with build-and-sign"
+            else:
+                session["reason"] = ("this build advertises in a form anything on the network can copy, and would be sent its "
+                                     "token in the clear; rebuild it with build-and-sign to attach")
         sessions.append(session)
     return sessions
 
@@ -589,17 +618,33 @@ def token():
         return None
 
 
+def signed_authorization(session, value, method, path, body):
+    """`DebugTrace-HMAC` for one request: ask the app for a nonce, then sign with it."""
+    base = session["url"].rstrip("/")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(base + "/_nonce", headers={"Accept": "application/json"}),
+                                    timeout=CALL_TIMEOUT_SECONDS) as response:
+            nonce = json.loads(response.read())["nonce"]
+    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as error:
+        raise ToolError(f"{session.get('appName')} gave no challenge at {session['url']}: {getattr(error, 'reason', error)}",
+                        "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`")
+    return f"DebugTrace-HMAC nonce={nonce}, mac={request_proof(value, nonce, method, path, body)}"
+
+
 def request(session, path, body=None):
     url = session["url"].rstrip("/") + path
     # Shown in the app's "Allow debug access?" prompt.
     headers = {"Accept": "application/json", "X-DebugTrace-Client": CLIENT_NAME}
     value = session.get("token") or token()
-    if value:
-        headers["Authorization"] = f"Bearer {value}"
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
+    if value and session.get("proof"):
+        # Found by Bonjour, so the address is only a claim: prove the token without sending it.
+        headers["Authorization"] = signed_authorization(session, value, "POST" if body is not None else "GET", path, data or b"")
+    elif value:
+        headers["Authorization"] = f"Bearer {value}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=CALL_TIMEOUT_SECONDS) as response:

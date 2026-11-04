@@ -23,19 +23,37 @@ TestFlight) never listens: `requested(...)` and `start()` both refuse.
   own Info.plist doesn't need either key for debugging, so an App Store build of an app with no
   LAN feature carries neither and never prompts.
 - **Bonjour.** The listener advertises `_debugtrace._tcp` as `debugtrace-<nonce>` with TXT
-  `txtvers=2`, `n` (a random nonce, new per listener) and `t` (base64url of the first 12
-  bytes of `HMAC-SHA256(token, "debugtrace-advert|" + n)`), when the Info.plist declares
+  `txtvers=3`, `n` (a random nonce, new per listener) and `t` (base64url of the first 12
+  bytes of `HMAC-SHA256(token, "debugtrace-advert3|" + n)`), when the Info.plist declares
   that type; iOS refuses undeclared types, so without it the server still runs,
   unadvertised. No app name, bundle id or stable id, so the record can't identify the app or
-  follow the device between networks. `debugtrace-mcp` browses with `dns-sd -Z`, finds the
+  follow the device between networks. The label carries the version, so a copy of a v3
+  record can't be passed off as an older one. `debugtrace-mcp` browses with `dns-sd -Z`, finds the
   ledger record whose token makes that tag, and lists the app under that record's identity.
-  `txtvers=1` records from older builds, which name their `keyId`, are still recognised.
+  Builds from before signed requests (`txtvers=1`, which names a `keyId`, and `txtvers=2`, tag
+  label `debugtrace-advert|`) are listed but never attached to over Bonjour: both can be copied by
+  anything on the network, and the client would send the copy the token. Rebuild with
+  build-and-sign.
   `debugtrace-mcp discover` prints the same as JSON (no tokens) for other tools, such as the
   Apparition Store page. Bonjour only finds apps on the local network. An attachable app is then
   reached at the device's tailnet name (its name lowercased) when that port answers, with the
   `.local` host as the fallback: macOS Local Network privacy silently refuses LAN connections
   from Python, Xcode's `/usr/bin/python3` included ("No route to host"), and WireGuard keeps
   the bearer token off the LAN. Off the local network, `bas --mcp` records a session.
+- **Signed requests: the token is never sent to a Bonjour address.** An advertisement, even one
+  whose tag matches, is only a claim about who answers at that address; a copy of it (the tag is a
+  plain value on the LAN) would otherwise be sent the bearer token. So a client that found an app by
+  Bonjour proves the token without sending it. `GET /_nonce` (open, like help) returns a random
+  single-use nonce, valid 30 seconds; the request then carries
+  `Authorization: DebugTrace-HMAC nonce=<n>, mac=<m>` with
+  `m = base64url(HMAC-SHA256(token, "debugtrace-request|" + n + "\n" + METHOD + "\n" + target + "\n" + hex(SHA-256(body))))`,
+  where `target` is the request target as sent (path and query). The nonce is spent by the first
+  attempt, right or wrong, and the proof covers the method, target and body, so a server that only
+  claims to be the app gets one request meant for it and nothing it can replay for another. What it
+  can still do is what any server on a plain-HTTP network can: read that request and answer it with
+  lies; use Tailscale off the home network. The `Bearer` form still works (curl, launch records
+  whose address `build-and-sign` itself recorded). Test vectors:
+  `Tests/DebugTraceServerTests/AttachTests.swift`, mirrored in the Python tool and Apparition's Rust Store.
 - **Ports are not identities.** The server takes the first free port in 8642–8691, so several
   apps can serve at once. Discovery and session records carry the port.
 - **Session records** (`bas --run --mcp`, a launch with `--log`) live in
