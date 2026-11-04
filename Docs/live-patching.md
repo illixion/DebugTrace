@@ -681,3 +681,12 @@ backend's 25–35% application slowdown or establish that it remains in the nati
 backend. A full comparison still needs matched normal, dynamic and native app
 builds with a representative CPU-bound workload; a GPU-bound Oneiros scene does
 not establish that result.
+
+The same session's Oneiros numbers, 0.35 ms average update on a normal build and
+0.37 ms on an Apparition backend build (about 6%), came from a capture with **no
+entry boundaries**: nothing in that build could be patched. So they hint at the cost
+of the build settings alone (testability, private imports, no dead-code stripping,
+no implicit-dynamic), and even that weakly: one run each, the scene GPU-bound, the
+update work tiny. They say nothing about the default dynamic backend, whose
+25–35% (11–15% with `INJECT_SCOPE=app`) still stands. The measurement this backend
+needs is the matched CPU-bound comparison above.
