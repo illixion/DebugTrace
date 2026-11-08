@@ -64,44 +64,56 @@ public final class DebugCrashReports: @unchecked Sendable {
         guard let identifier = Bundle.main.bundleIdentifier, !identifier.hasPrefix("com.apple.") else { return }
         // DEBUGTRACE_LEGACY_METRICKIT=1 forces the pre-27 path, to test it on a 27 device.
         let forceLegacy = ProcessInfo.processInfo.environment["DEBUGTRACE_LEGACY_METRICKIT"] == "1"
+        // MetricManager and its types exist only in the version 27 SDK, so an older toolchain (Xcode
+        // 26.x is Swift 6.3 or earlier, Xcode 27 is Swift 6.4) cannot compile that path even behind
+        // `#available`. It falls back to MXMetricManager there.
+        #if compiler(>=6.4)
         if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *), !forceLegacy {
-            let manager = MetricManager()
-            let task = Task { [weak self] in
-                for await report in manager.diagnosticReports {
-                    guard let self else { return }
-                    let kind: String
-                    switch report.result {
-                    case .crash: kind = "crash"
-                    case .hang: kind = "hang"
-                    case .cpuException: kind = "cpuException"
-                    case .diskWriteException: kind = "diskWriteException"
-                    case .appLaunch: kind = "appLaunch"
-                    @unknown default: kind = "unknown"
-                    }
-                    // A crash's call-stack tree nests once per frame: converted on a
-                    // deep stack, with each frame tree flattened as it is encoded,
-                    // so nothing deep is ever stored (see Self.flattened).
-                    let json: JSONValue? = DebugDeepStack.run {
-                        let encoder = JSONValueEncoder()
-                        encoder.intercept = { value in
-                            (value as? ContiguousArray<CallStackFrame>).map(Self.flatFrames)
-                        }
-                        return (try? encoder.encode(report)).map(Self.flattened)
-                    }
-                    guard let json else { continue }
-                    self.record(kinds: [kind], report: json, source: "MetricManager")
-                }
-            }
-            lock.lock(); retained = [manager, TaskBox(task)]; lock.unlock()
-        } else {
-            let subscriber = LegacySubscriber { [weak self] kinds, json in
-                self?.record(kinds: kinds, report: json, source: "MXMetricManager")
-            }
-            lock.lock(); retained = [subscriber]; lock.unlock()
-            MXMetricManager.shared.add(subscriber)
+            startMetricManager()
+            return
         }
         #endif
+        let subscriber = LegacySubscriber { [weak self] kinds, json in
+            self?.record(kinds: kinds, report: json, source: "MXMetricManager")
+        }
+        lock.lock(); retained = [subscriber]; lock.unlock()
+        MXMetricManager.shared.add(subscriber)
+        #endif
     }
+
+    #if canImport(MetricKit) && !os(tvOS) && compiler(>=6.4)
+    @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
+    private func startMetricManager() {
+        let manager = MetricManager()
+        let task = Task { [weak self] in
+            for await report in manager.diagnosticReports {
+                guard let self else { return }
+                let kind: String
+                switch report.result {
+                case .crash: kind = "crash"
+                case .hang: kind = "hang"
+                case .cpuException: kind = "cpuException"
+                case .diskWriteException: kind = "diskWriteException"
+                case .appLaunch: kind = "appLaunch"
+                @unknown default: kind = "unknown"
+                }
+                // A crash's call-stack tree nests once per frame: converted on a
+                // deep stack, with each frame tree flattened as it is encoded,
+                // so nothing deep is ever stored (see Self.flattened).
+                let json: JSONValue? = DebugDeepStack.run {
+                    let encoder = JSONValueEncoder()
+                    encoder.intercept = { value in
+                        (value as? ContiguousArray<CallStackFrame>).map(Self.flatFrames)
+                    }
+                    return (try? encoder.encode(report)).map(Self.flattened)
+                }
+                guard let json else { continue }
+                self.record(kinds: [kind], report: json, source: "MetricManager")
+            }
+        }
+        lock.lock(); retained = [manager, TaskBox(task)]; lock.unlock()
+    }
+    #endif
 
     func record(kinds: [String], report: JSONValue, source: String) {
         guard let directory else { return }
@@ -171,7 +183,7 @@ public final class DebugCrashReports: @unchecked Sendable {
         return out
     }
 
-    #if canImport(MetricKit) && !os(tvOS)
+    #if canImport(MetricKit) && !os(tvOS) && compiler(>=6.4)
     @available(iOS 27.0, macOS 27.0, visionOS 27.0, *)
     static func flatFrames(_ roots: ContiguousArray<CallStackFrame>) -> JSONValue {
         var out: [JSONValue] = []
