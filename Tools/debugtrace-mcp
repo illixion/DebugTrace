@@ -109,12 +109,13 @@ TOOLS = [
     },
     {
         "name": "help",
-        "description": "An app's self-describing API: every endpoint with its kind (query or command), typed parameters, defaults and ranges, and conventions. Pass `endpoint` for just one.",
+        "description": "An app's self-describing API: every endpoint with its kind (query or command), typed parameters, defaults and ranges, and conventions. Pass `endpoint` for just one. An app that hosts several modules in one process (Nexus) lists only the names of each module's endpoints; pass `module` to describe one module's, or `all`.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "app": {"type": "string", "description": "app name or bundle id, with @device when it runs on several (Hypnos@ixPhone); optional when only one app is running"},
                 "endpoint": {"type": "string", "description": "one endpoint's name"},
+                "module": {"type": "string", "description": "an app that hosts several modules: the module whose endpoints to describe, or `all`"},
             },
             "additionalProperties": False,
         },
@@ -718,7 +719,12 @@ def tool_apps(_):
 def tool_help(arguments):
     session = verified(resolve(arguments.get("app")))
     endpoint = arguments.get("endpoint")
-    path = "/" + (f"?endpoint={urllib.request.quote(endpoint)}" if endpoint else "")
+    module = arguments.get("module")
+    path = "/"
+    if endpoint:
+        path += f"?endpoint={urllib.request.quote(endpoint)}"
+    elif module:
+        path += f"?module={urllib.request.quote(module)}"
     status, _, raw = request(session, path)
     return text_result(raw.decode("utf-8", "replace"), is_error=status >= 400)
 

@@ -57,6 +57,10 @@ public struct DebugEndpoint: Sendable {
     /// frame grab for an immersive space, say): the server then asks like it does for `_screenshot`.
     public let sensitivity: Sensitivity
     public let timeout: Duration
+    /// Which module of the app registered this, when one process hosts several apps (Nexus). Nil in
+    /// an app that is one thing. Set by `DebugSurface.inModule(_:_:)` or `inModule(_:)`, and shown
+    /// next to the endpoint in `GET /`, in a trace and in the MCP tool list.
+    public let module: String?
     let handler: Handler
 
     public init(
@@ -70,6 +74,7 @@ public struct DebugEndpoint: Sendable {
         releaseSafe: Bool = false,
         sensitivity: Sensitivity = .none,
         timeout: Duration = .seconds(30),
+        module: String? = nil,
         handler: @escaping Handler
     ) {
         self.releaseSafe = sensitivity == .none && releaseSafe
@@ -82,7 +87,21 @@ public struct DebugEndpoint: Sendable {
         self.destructive = destructive
         self.trace = kind == .command || sensitivity != .none ? .never : trace
         self.timeout = timeout
+        self.module = module
         self.handler = handler
+    }
+
+    /// This endpoint, owned by `module`.
+    public func inModule(_ module: String) -> DebugEndpoint {
+        copy(module: module)
+    }
+
+    /// The same endpoint under another name or description, for a surface that has to move one aside.
+    func copy(name: String? = nil, description: String? = nil, module: String?) -> DebugEndpoint {
+        DebugEndpoint(name: name ?? self.name, kind: kind, description: description ?? self.description,
+                      parameters: parameters, version: version, destructive: destructive, trace: trace,
+                      releaseSafe: releaseSafe, sensitivity: sensitivity, timeout: timeout,
+                      module: module, handler: handler)
     }
 
     /// The arguments a trace calls this with, or nil if it is not traced.

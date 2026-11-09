@@ -37,7 +37,7 @@ import Testing
 
     let exited = Flag()
 
-    func start() async throws -> (DebugTraceServer, Client) {
+    func start(_ configure: (DebugSurface) -> Void = { _ in }) async throws -> (DebugTraceServer, Client) {
         let surface = DebugSurface()
         surface.register(.query("position", "player position", parameters: [
             .string("space", "coordinate space", default: "world", choices: ["world", "chunk"]),
@@ -52,6 +52,7 @@ import Testing
         surface.register(.raw("exit", kind: .command, "leave", destructive: true) { _ in
             try DebugResult.json(["exiting": true]).then { flag.value = true }
         })
+        configure(surface)
         let server = DebugTraceServer(surface: surface, configuration: .init(ports: 0...0, binding: .loopback, authentication: .token("secret"), approval: .allowAll))
         let port = try await server.start()
         let configuration = URLSessionConfiguration.ephemeral
@@ -87,6 +88,65 @@ import Testing
 
         let (_, one) = try await client.json("GET", "/_help?endpoint=position", token: "secret")
         #expect(one["endpoints"]?.arrayValue?.count == 1)
+    }
+
+    /// One process, several modules (Nexus): `GET /` lists what is no module's and each module's
+    /// names, `?module=` describes one, and the MCP tool list says whose each tool is.
+    @Test func helpGroupsEndpointsByModule() async throws {
+        let (server, client) = try await start { surface in
+            surface.inModule("hypnos") { surface.register(.query("film", "the film player") { _ in ["ok": true] }) }
+            surface.inModule("raven") { surface.register(.query("assistant", "the page assistant") { _ in ["ok": true] }) }
+        }
+        defer { server.stop() }
+
+        let (_, summary) = try await client.json("GET", "/")
+        let names = (summary["endpoints"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(names.contains("position") && !names.contains("film"), "module endpoints stay out of the default listing")
+        #expect(summary["modules"]?["hypnos"] == ["film"])
+        #expect(summary["modules"]?["raven"] == ["assistant"])
+        #expect(summary["modulesNote"]?.stringValue?.contains("?module=") == true)
+
+        let (_, hypnos) = try await client.json("GET", "/?module=hypnos")
+        let hypnosEndpoints = hypnos["endpoints"]?.arrayValue ?? []
+        #expect(hypnosEndpoints.compactMap { $0["name"]?.stringValue } == ["film"])
+        #expect(hypnosEndpoints.first?["module"] == "hypnos")
+
+        let (_, everything) = try await client.json("GET", "/?module=all")
+        let all = (everything["endpoints"]?.arrayValue ?? []).compactMap { $0["name"]?.stringValue }
+        #expect(all.contains("film") && all.contains("assistant") && all.contains("position"))
+
+        let (_, one) = try await client.json("GET", "/?endpoint=assistant")
+        #expect(one["endpoints"]?.arrayValue?.first?["module"] == "raven")
+
+        let (status, unknown) = try await client.json("GET", "/?module=longwave")
+        #expect(status == 404)
+        #expect(unknown["error"]?["hint"]?.stringValue?.contains("hypnos, raven") == true)
+
+        let (_, tools) = try await client.json("POST", "/mcp", json: #"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        let film = (tools["result"]?["tools"]?.arrayValue ?? []).first { $0["name"] == "film" }
+        #expect(film?["description"]?.stringValue?.hasPrefix("[hypnos] Query") == true)
+    }
+
+    /// The Simulator has nobody at the device to tap Allow, so a request over loopback is let in;
+    /// a device or a Mac never is, and a request from another machine is not, in the Simulator either.
+    @Test func theSimulatorLetsLoopbackIn() {
+        let allows = DebugTraceServer.simulatorAutoApproves
+        #expect(allows(nil, true, true))
+        #expect(allows("allow", true, true))
+        #expect(!allows("ask", true, true), "DEBUGTRACE_SIMULATOR_APPROVE=ask brings the prompts back")
+        #expect(!allows(nil, false, true), "another machine on the network still asks")
+        #expect(!allows(nil, true, false), "a device or a Mac always asks")
+        #expect(!allows("allow", true, false), "the variable cannot turn it on outside the Simulator")
+    }
+
+    @Test func anAppWithoutModulesKeepsItsFullListing() async throws {
+        let (server, client) = try await start()
+        defer { server.stop() }
+        let (_, help) = try await client.json("GET", "/")
+        #expect(help["modules"] == nil)
+        #expect((help["endpoints"]?.arrayValue ?? []).contains { $0["name"] == "teleport" })
+        let (status, _) = try await client.json("GET", "/?module=hypnos")
+        #expect(status == 404)
     }
 
     /// A signed request: the token never travels, each nonce works once, and the proof covers

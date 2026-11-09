@@ -45,10 +45,24 @@ public final class DebugSurface {
 
     // MARK: Registration
 
-    /// Registers an endpoint, replacing one of the same name.
+    /// Registers an endpoint, replacing one of the same name from the same module.
+    ///
+    /// One process can host several apps (Nexus). Each registers inside `inModule(_:_:)`, which tags
+    /// its endpoints, and a name another module already holds is never silently replaced: the
+    /// newcomer is registered as `<module><Name>` (`ravenList`) with a note in its description, and
+    /// the clash is logged. Names stay as each app wrote them otherwise, so an app's own docs,
+    /// skills and panels work the same standalone and hosted.
     public func register(_ endpoint: DebugEndpoint) {
+        var endpoint = endpoint
+        if !endpoint.isBuiltin, endpoint.module == nil, let registeringModule {
+            endpoint = endpoint.inModule(registeringModule)
+        }
         precondition(endpoint.isBuiltin || isValidName(endpoint.name),
                      "DebugSurface: '\(endpoint.name)' is not a valid endpoint name (\(Self.namePattern))")
+        if !endpoint.isBuiltin, let taken = endpoints[endpoint.name], taken.module != endpoint.module {
+            guard let moved = movedAside(endpoint, taken: taken) else { return }
+            endpoint = moved
+        }
         if endpoints[endpoint.name] == nil { order.append(endpoint.name) }
         endpoints[endpoint.name] = endpoint
     }
@@ -60,6 +74,60 @@ public final class DebugSurface {
     public func unregister(_ name: String) {
         endpoints[name] = nil
         order.removeAll { $0 == name }
+    }
+
+    /// Everything registered while `body` runs belongs to `module`: a short camelCase name for one
+    /// app of a process that hosts several (`character`, `hypnos`). The host wraps each module's
+    /// construction in this, so the modules themselves need no change.
+    public func inModule<T>(_ module: String, _ body: () throws -> T) rethrows -> T {
+        precondition(Self.isValidModuleName(module),
+                     "DebugSurface: '\(module)' is not a valid module name (\(Self.modulePattern))")
+        let outer = registeringModule
+        registeringModule = module
+        defer { registeringModule = outer }
+        return try body()
+    }
+
+    /// Removes every endpoint a module registered, for a module that is torn down.
+    public func unregister(module: String) {
+        let names = order.filter { endpoints[$0]?.module == module }
+        for name in names { unregister(name) }
+    }
+
+    /// Modules that registered endpoints, in the order they first did.
+    public var modules: [String] {
+        var seen = Set<String>()
+        return order.compactMap { endpoints[$0]?.module }.filter { seen.insert($0).inserted }
+    }
+
+    /// Module names: short camelCase, because they prefix an endpoint name when two modules want the same one.
+    public static let modulePattern = "^[a-z][A-Za-z0-9]{0,15}$"
+
+    static func isValidModuleName(_ name: String) -> Bool {
+        name.range(of: modulePattern, options: .regularExpression) != nil
+    }
+
+    private var registeringModule: String?
+    private static let log = DebugLogger(subsystem: Bundle.main.bundleIdentifier ?? "DebugTrace", category: "DebugSurface")
+
+    /// `endpoint` under `<module><Name>`, because another module holds its name; nil (and logged) when
+    /// that name is also taken, or the endpoint has no module to prefix it with.
+    private func movedAside(_ endpoint: DebugEndpoint, taken: DebugEndpoint) -> DebugEndpoint? {
+        let owner = taken.module ?? "the app"
+        guard let module = endpoint.module else {
+            Self.log.error("endpoint '\(endpoint.name, privacy: .public)' replaces one registered by \(owner, privacy: .public): it has no module to tell it apart, so the later one wins")
+            return endpoint
+        }
+        let prefixed = String((module + endpoint.name.prefix(1).uppercased() + endpoint.name.dropFirst()).prefix(48))
+        if let other = endpoints[prefixed], other.module != module {
+            Self.log.error("endpoint '\(endpoint.name, privacy: .public)' of \(module, privacy: .public) is not registered: \(owner, privacy: .public) holds the name and '\(prefixed, privacy: .public)' is taken too")
+            return nil
+        }
+        Self.log.error("endpoint '\(endpoint.name, privacy: .public)' of \(module, privacy: .public) is registered as '\(prefixed, privacy: .public)': \(owner, privacy: .public) holds the name")
+        return endpoint.copy(
+            name: prefixed,
+            description: endpoint.description + " (Registered as '\(prefixed)': another module holds '\(endpoint.name)'.)",
+            module: module)
     }
 
     public func registerAttachment(_ name: String, provider: @escaping @MainActor @Sendable () async throws -> Data?) {
@@ -216,6 +284,7 @@ public final class DebugSurface {
                 "version": .int(endpoint.version),
                 "elapsedMs": .double(Self.milliseconds(elapsed)),
             ]
+            if let module = endpoint.module { entry["module"] = .string(module) }
             switch result {
             case .success(let output):
                 output.afterDelivery?()

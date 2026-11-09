@@ -124,6 +124,71 @@ import Testing
         #expect(snapshot.files["attachments/frame.png"] == Data([0x89, 0x50]))
     }
 
+    // MARK: Modules in one process
+
+    @Test func endpointsRegisteredInAModuleCarryIt() {
+        let surface = DebugSurface(includeBuiltins: false)
+        surface.inModule("hypnos") {
+            surface.register(.query("film", "film") { _ in ["ok": true] })
+        }
+        surface.register(.query("hostOnly", "host") { _ in ["ok": true] })
+        #expect(surface.endpoint(named: "film")?.module == "hypnos")
+        #expect(surface.endpoint(named: "hostOnly")?.module == nil)
+        #expect(surface.modules == ["hypnos"])
+    }
+
+    @Test func aNameAnotherModuleHoldsIsNotSilentlyReplaced() async throws {
+        let surface = DebugSurface(includeBuiltins: false)
+        surface.inModule("character") {
+            surface.register(.query("state", "the character's") { _ in ["who": "character"] })
+        }
+        surface.inModule("hypnos") {
+            surface.register(.query("state", "the player's") { _ in ["who": "hypnos"] })
+        }
+        #expect(try await surface.call("state").get().json == ["who": "character"])
+        #expect(try await surface.call("hypnosState").get().json == ["who": "hypnos"])
+        #expect(surface.endpoint(named: "hypnosState")?.module == "hypnos")
+        #expect(surface.endpoint(named: "hypnosState")?.description.contains("'state'") == true)
+        #expect(surface.modules == ["character", "hypnos"])
+    }
+
+    @Test func registeringAgainInTheSameModuleReplaces() async throws {
+        let surface = DebugSurface(includeBuiltins: false)
+        for version in 1...2 {
+            surface.inModule("raven") {
+                surface.register(.query("assistant", "a") { _ in ["version": version] })
+            }
+        }
+        #expect(try await surface.call("assistant").get().json == ["version": 2])
+        #expect(surface.catalog.count == 1)
+    }
+
+    @Test func aModuleCanBeUnregisteredWhole() {
+        let surface = DebugSurface(includeBuiltins: false)
+        surface.inModule("raven") {
+            surface.register(.query("assistant", "a") { _ in ["ok": true] })
+            surface.register(.command("assistantStop", "b") { _ in ["ok": true] })
+        }
+        surface.inModule("hypnos") { surface.register(.query("film", "c") { _ in ["ok": true] }) }
+        surface.unregister(module: "raven")
+        #expect(surface.catalog.map(\.name) == ["film"])
+        #expect(surface.modules == ["hypnos"])
+    }
+
+    @Test func snapshotNamesTheModule() async {
+        let surface = DebugSurface(includeBuiltins: false)
+        surface.inModule("hypnos") { surface.register(.query("film", "c") { _ in ["ok": true] }) }
+        let snapshot = await surface.snapshot()
+        #expect(snapshot.json["providers"]?["film"]?["module"] == "hypnos")
+    }
+
+    @Test func builtinsAreNeverTaggedOrMoved() {
+        let surface = DebugSurface()
+        surface.inModule("hypnos") { surface.register(.query("film", "c") { _ in ["ok": true] }) }
+        #expect(surface.endpoint(named: "_info")?.module == nil)
+        #expect(surface.modules == ["hypnos"])
+    }
+
     @Test func untypedHandlersStillWork() async throws {
         let surface = DebugSurface(includeBuiltins: false)
         surface.register(.untyped("legacy", kind: .query, "old route") { _ in

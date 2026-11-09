@@ -9,14 +9,26 @@ import Foundation
 /// signature without paying for the whole catalog again.
 @MainActor
 enum HelpDocument {
-    static func build(catalog: [DebugEndpoint], baseURL: String, tokenRequired: Bool, only: String?) -> JSONValue {
-        let endpoints = catalog.filter { only == nil || $0.name == only }
+    /// Passing `module` lists that module's endpoints, or every endpoint for `all`. Without it, a
+    /// process that hosts several modules (Nexus) lists what belongs to none of them and, per
+    /// module, only the names: its endpoints would otherwise be a reply of a few hundred entries.
+    static func build(catalog: [DebugEndpoint], baseURL: String, tokenRequired: Bool, only: String?,
+                      module: String? = nil) -> JSONValue {
         let auth = tokenRequired ? " -H \"Authorization: Bearer $DEBUG_TOKEN\"" : ""
+        var modules: [String] = []
+        for module in catalog.compactMap(\.module) where !modules.contains(module) { modules.append(module) }
+        let summarized = only == nil && module == nil && !modules.isEmpty
+        let endpoints = catalog.filter { endpoint in
+            if let only { return endpoint.name == only }
+            if summarized { return endpoint.module == nil }
+            if let module, module != "all" { return endpoint.module == module }
+            return true
+        }
         let described: [JSONValue] = endpoints.map { describe($0, baseURL: baseURL, auth: auth) }
         if only != nil { return ["endpoints": .array(described)] }
 
         let info = DebugAppInfo.current()
-        return [
+        var document: [String: JSONValue] = [
             "service": "debugtrace/1",
             "app": [
                 "name": .string(info.app.name),
@@ -44,6 +56,15 @@ enum HelpDocument {
             "mcp": .string("claude mcp add --transport http \(mcpName(info.app.name)) \(baseURL)/mcp\(tokenRequired ? " --header \"Authorization: Bearer $DEBUG_TOKEN\"" : "")"),
             "endpoints": .array(described),
         ]
+        if !modules.isEmpty {
+            document["modules"] = .object(Dictionary(uniqueKeysWithValues: modules.map { name in
+                (name, JSONValue.array(catalog.filter { $0.module == name }.map { .string($0.name) }))
+            }))
+            document["modulesNote"] = .string(summarized
+                ? "This process hosts several modules; each one's endpoint names are in `modules`. GET /?module=<name> describes one module's endpoints, GET /?module=all every endpoint, GET /?endpoint=<name> one."
+                : "Showing \(module == "all" ? "every module" : "module '\(module ?? "")'"); `modules` lists each module's endpoint names.")
+        }
+        return .object(document)
     }
 
     /// What `GET /` shows a caller without the token: how to get in, nothing
@@ -85,6 +106,7 @@ enum HelpDocument {
         if endpoint.destructive { entry["destructive"] = true }
         if endpoint.version != 1 { entry["version"] = .int(endpoint.version) }
         if endpoint.traceArguments != nil { entry["inTrace"] = true }
+        if let module = endpoint.module { entry["module"] = .string(module) }
         return .object(entry)
     }
 

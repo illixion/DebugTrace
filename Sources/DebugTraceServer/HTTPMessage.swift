@@ -11,6 +11,9 @@ struct HTTPRequest: Sendable {
     let query: [String: String]
     let headers: [String: String]
     let body: Data
+    /// Whether the connection came from this device's own loopback interface. Set by the server
+    /// from the connection, never parsed from the request.
+    var fromLoopback = false
 
     func header(_ name: String) -> String? { headers[name.lowercased()] }
 }

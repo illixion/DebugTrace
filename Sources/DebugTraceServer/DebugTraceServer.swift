@@ -449,7 +449,8 @@ public final class DebugTraceServer {
             connection.cancel()
         case .invalid(let status, let message):
             send(errorResponse(DebugError(.invalidArgument, message), status: status), on: connection)
-        case .complete(let request):
+        case .complete(var request):
+            request.fromLoopback = Self.isLoopback(connection)
             Task { @MainActor in
                 let (response, after) = await self.respond(to: request)
                 self.send(response, on: connection, then: after)
@@ -726,10 +727,43 @@ public final class DebugTraceServer {
         }
     }
 
+    /// In the Simulator nobody is at the device to tap Allow: the app runs on the developer's own
+    /// Mac, and the clients that matter (an agent's `debugtrace-mcp`, a script) are on it too. So a
+    /// request that arrives over loopback is allowed without asking, for access, code changes and
+    /// screen capture alike. A request from another machine (a simulator app listens on the Mac's
+    /// network interfaces too) still asks, which in practice means it is refused.
+    /// `DEBUGTRACE_SIMULATOR_APPROVE=ask` in the launch environment (`SIMCTL_CHILD_` from the shell)
+    /// brings the prompts back, to try the approval window itself. Never true on a device or a Mac.
+    nonisolated static func simulatorAutoApproves(environment: String?, fromLoopback: Bool, simulator: Bool) -> Bool {
+        simulator && fromLoopback && environment != "ask"
+    }
+
+    private nonisolated static var isSimulator: Bool {
+        #if targetEnvironment(simulator)
+        true
+        #else
+        false
+        #endif
+    }
+
+    /// Whether `connection`'s peer is this device's loopback interface.
+    private nonisolated static func isLoopback(_ connection: NWConnection) -> Bool {
+        guard case .hostPort(let host, _)? = connection.currentPath?.remoteEndpoint else { return false }
+        switch host {
+        case .ipv4(let address): return address.isLoopback
+        case .ipv6(let address): return address.isLoopback || address.asIPv4?.isLoopback == true
+        default: return false
+        }
+    }
+
     /// Nil when the person at the device has allowed this client (for this launch, or for
     /// this one patch).
     private func approve(_ request: HTTPRequest, purpose: DebugApprovalRequest.Purpose = .access,
                          detail: String? = nil) async -> DebugError? {
+        if Self.simulatorAutoApproves(environment: ProcessInfo.processInfo.environment["DEBUGTRACE_SIMULATOR_APPROVE"],
+                                      fromLoopback: request.fromLoopback, simulator: Self.isSimulator) {
+            return nil
+        }
         let client = DebugApprovals.clientName(header: request.header("x-debugtrace-client"),
                                                userAgent: request.header("user-agent"))
         let appName = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String)
@@ -773,8 +807,16 @@ public final class DebugTraceServer {
         if let only, !(surface.endpoint(named: only).map(permits) ?? false) {
             return errorResponse(surface.notFound(only))
         }
+        let module = request.query["module"]
+        if let module, module != "all", !surface.modules.contains(module) {
+            return errorResponse(DebugError(
+                .notFound, "no module named '\(module)'",
+                hint: surface.modules.isEmpty
+                    ? "this app has no modules: GET / lists its endpoints"
+                    : "modules: \(surface.modules.joined(separator: ", ")); module=all lists every endpoint"))
+        }
         let document = HelpDocument.build(catalog: servedCatalog, baseURL: baseURL(request),
-                                          tokenRequired: token != nil, only: only)
+                                          tokenRequired: token != nil, only: only, module: module)
         return .json(200, document.serialized(pretty: request.query["pretty"] != "0"))
     }
 

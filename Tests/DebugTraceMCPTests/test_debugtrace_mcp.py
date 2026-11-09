@@ -186,6 +186,17 @@ class OtherTools(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("app, endpoint", result["content"][0]["text"])
 
+    def test_help_can_ask_for_one_module(self):
+        with Recorder() as rec:
+            result = call_tool("help", {"module": "hypnos film"})
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(rec.sent[0][1], "/?module=hypnos%20film")
+
+    def test_help_for_one_endpoint_wins_over_a_module(self):
+        with Recorder() as rec:
+            call_tool("help", {"endpoint": "film", "module": "hypnos"})
+        self.assertEqual(rec.sent[0][1], "/?endpoint=film")
+
     def test_non_object_tool_arguments(self):
         reply = mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                             "params": {"name": "apps", "arguments": [1]}})

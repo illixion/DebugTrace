@@ -27,6 +27,10 @@ let taps = DebugTunables.integer("render.taps", 4, range: 1...16)
 - Code that caches a derived value (a LUT, a material) reacts with
   `DebugTunables.onChange { key in … }`. A SwiftUI view that shows tuned values reads
   `DebugTunables.revision` in `body` so it redraws.
+- A value that is not tuned by feel but set before a run (a test's duration, a source clip) is
+  a tunable too: the page lists it, an agent sets it with `_tune`, and `onChange` tells the code
+  to reload what depends on it. That is how a rarely used developer screen becomes a few
+  sliders and an endpoint instead of a window.
 - Values last for the run only. When one feels right, write it back as the new default.
 
 A tunable added by a live patch (`inject`) registers the first time the patched code reads

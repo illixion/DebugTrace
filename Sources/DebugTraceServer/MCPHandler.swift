@@ -101,7 +101,8 @@ final class MCPHandler {
     }
 
     static func toolDefinition(_ endpoint: DebugEndpoint) -> JSONValue {
-        let prefix = endpoint.kind == .query ? "Query (read-only). " : "Command (changes app state). "
+        let module = endpoint.module.map { "[\($0)] " } ?? ""
+        let prefix = module + (endpoint.kind == .query ? "Query (read-only). " : "Command (changes app state). ")
         return [
             "name": .string(endpoint.name),
             "description": .string(prefix + endpoint.description),

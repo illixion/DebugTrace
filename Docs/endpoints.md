@@ -40,6 +40,27 @@ anything:
   shape, `addsDiagnostics: false` keeps `_profile`, `_screenshot` and `_screen` off the
   surface, and `mcpServerName`/`mcpInstructions` replace what `initialize` says.
 
+## Several modules in one process
+
+A host that runs several apps as modules of one process (Nexus) has one server and one
+`DebugSurface`, so the agent keeps one `apps` entry. The host builds each module inside
+`DebugSurface.shared.inModule("hypnos") { … }`, which tags every endpoint the module registers
+while it runs, so the modules need no change and their endpoint names stay as they wrote them
+(an app's docs, skills and saved panels then work standalone and hosted alike). A module name is
+short camelCase.
+
+- **A name another module holds is never silently replaced.** The newcomer is registered as
+  `<module><Name>` (`ravenList`), its description says so, and the clash is logged. The same module
+  registering a name again replaces it, as before.
+- **`GET /` lists by module.** With modules present it shows the built-ins and what belongs to no
+  module, then each module's endpoint *names* under `modules`; `?module=<name>` describes one
+  module's endpoints, `?module=all` every endpoint, `?endpoint=<name>` one. (The `apps` MCP's `help`
+  takes `module` too.) Each described endpoint carries `module`, the MCP tool description starts with
+  `[module]`, and a trace's `providers` entries name theirs.
+- **`unregister(module:)`** removes a module's endpoints, for a module that is torn down.
+- **Tunables** are not tagged: put the module first in the key (`hypnos.film.peakNits` groups
+  under `hypnos`). A standalone app keeps its own keys.
+
 Built-ins every app gets: `_info`, `_logs`, `_features`, `_memory`, `_snapshot`, `_trace`; development builds with the server also get `_screenshot` and `_screen` ([inspecting-a-running-app.md](inspecting-a-running-app.md)). `_memory` is
 read-only and `releaseSafe` (sizes only): footprint, peak, `availableBytes` (headroom before jetsam,
 `os_proc_available_memory`), malloc totals, Metal's allocated bytes and the largest kinds of mapped

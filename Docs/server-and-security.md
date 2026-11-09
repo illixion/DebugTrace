@@ -124,6 +124,13 @@ text and locations are personal.
   other apps) and for a network-bound server it is ignored, and the server logs that it was. Don't work
   around the prompt by registering an image endpoint without `sensitivity: .screenCapture`: that hides
   the capture from the person at the device everywhere, not just on your Mac.
+- **The Simulator doesn't ask.** An app in the iOS, visionOS or tvOS Simulator runs on the developer's
+  own Mac, with nobody at a device to tap Allow, so a request that arrives over **loopback** is allowed
+  without a prompt: debug access, code changes and screen capture alike. A request from another machine
+  (the Simulator listens on the Mac's network interfaces too) still asks. `DEBUGTRACE_SIMULATOR_APPROVE=ask`
+  in the launch environment (`SIMCTL_CHILD_DEBUGTRACE_SIMULATOR_APPROVE=ask xcrun simctl launch …`)
+  brings the prompts back, to try the approval window itself. It never applies on a device or a Mac. An
+  app needs no flag or `approval: .allowAll` of its own for this.
 - **Loopback is not exempt:** on iOS, other apps on the same device can reach 127.0.0.1.
 - **Browsers are refused.** Any non-GET request carrying `Origin` gets a 403, so a web page
   can't POST commands through the user's browser. No CORS headers are sent. The old server
