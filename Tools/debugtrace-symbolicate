@@ -2,6 +2,7 @@
 """Symbolicate the MetricKit reports in a debug trace against the dSYMs build-and-sign kept.
 
     debugtrace-symbolicate <trace id | trace folder | crashes/<id>.json | crash.ips> [--all] [--dsyms DIR]
+    debugtrace-symbolicate import-dsyms <dSYMs.zip>... [--dsyms DIR]
 
 A trace id is looked up in the Apparition Store's data/traces (STORE_DATA overrides). dSYMs
 come from ~/.local/state/debugtrace/dsyms (DEBUGTRACE_DSYM_DIR, or --dsyms): build-and-sign
@@ -9,16 +10,27 @@ keeps immutable sets per build, indexed by binary UUID (legacy app/device slots 
 binaries it has no dSYM for (Apple's, or an older build) are printed as `name +offset`, or with
 the symbol the device already put in an .ips.
 
+import-dsyms keeps the dSYMs of a public release there too, one set per zip
+(`<App>-<version>-<platform>-dSYMs.zip`, as a release attaches them). A public build has no
+build id, and needs none: a crash report names its binaries by UUID, which is how the archive
+is read.
+
 By default only the thread the OS blamed is printed; --all prints every thread, following
 the heaviest path through a hang's sample tree. See Docs/traces.md."""
 import argparse
 import glob
+import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
+import zipfile
 
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 DEFAULT_DSYMS = os.environ.get("DEBUGTRACE_DSYM_DIR") or os.path.join(STATE, "debugtrace", "dsyms")
@@ -124,6 +136,109 @@ def archive(dsyms_dir):
             found[uuid] = {**info, "dwarf": dwarf, "buildId": slot.get("buildId") or slot.get("keyId"),
                            "bundleId": slot.get("bundleId"), "device": slot.get("device"), "build": slot.get("build")}
     return found
+
+
+def dwarf_uuids(dsym):
+    """[(UUID, arch, DWARF file)] of a .dSYM, as `dwarfdump --uuid` lists them."""
+    cmd = shlex.split(os.environ.get("DEBUGTRACE_DWARFDUMP", "xcrun dwarfdump")) + ["--uuid", dsym]
+    out = subprocess.run(cmd, capture_output=True, text=True).stdout
+    return [(uuid.upper(), arch, path) for uuid, arch, path in
+            re.findall(r"^UUID: ([0-9A-Fa-f-]{36}) \(([^)]+)\) (.+)$", out, re.M)]
+
+
+def file_digest(path):
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+            size += len(block)
+    return digest.hexdigest(), size
+
+
+RELEASE_ZIP = re.compile(r"^(?P<app>.+)-(?P<version>\d+(?:\.\d+)*)-(?P<platform>[A-Za-z]+)-dSYMs\.zip$")
+
+
+def import_release(zip_path, dsyms_dir):
+    """Keeps one release zip's dSYMs as a set of their own in the archive, indexed by binary
+    UUID like a build's. Returns a line saying what happened. Importing the same zip again
+    changes nothing; a set is never replaced, and no other set is touched."""
+    name = os.path.basename(zip_path)
+    os.makedirs(dsyms_dir, exist_ok=True)
+    stage = tempfile.mkdtemp(prefix=".incoming-", dir=dsyms_dir)
+    try:
+        with zipfile.ZipFile(zip_path) as archive_file:
+            if sum(item.file_size for item in archive_file.infolist()) > 8 << 30:
+                raise ValueError("the zip unpacks to more than 8 GB: not a release's dSYMs")
+            for member in archive_file.namelist():
+                parts = member.replace("\\", "/").split("/")
+                if member.startswith(("/", "\\")) or ".." in parts or (parts and parts[0].endswith(":")):
+                    raise ValueError(f"unsafe path in the zip: {member!r}")
+            archive_file.extractall(stage)
+        bundles = []
+        for root, dirs, _ in os.walk(stage):
+            found = sorted(d for d in dirs if d.endswith(".dSYM"))
+            bundles += [os.path.join(root, d) for d in found]
+            dirs[:] = [d for d in dirs if not d.endswith(".dSYM")]
+        stage_real = os.path.realpath(stage)
+        uuids, identity = {}, {}
+        # The app's own dSYM names the release; a framework's comes after it.
+        for bundle in sorted(bundles, key=lambda b: (not b.endswith(".app.dSYM"), b)):
+            for uuid, arch, dwarf in dwarf_uuids(bundle):
+                dwarf = os.path.realpath(dwarf)
+                if not dwarf.startswith(stage_real + os.sep) or not os.path.isfile(dwarf):
+                    continue
+                sha256, size = file_digest(dwarf)
+                uuids.setdefault(uuid, {"arch": arch, "dwarf": os.path.relpath(dwarf, stage_real), "sha256": sha256, "bytes": size})
+            try:
+                with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as handle:
+                    info = plistlib.load(handle)
+            except (OSError, ValueError, plistlib.InvalidFileException):
+                info = {}
+            if not identity and info.get("CFBundleIdentifier"):
+                identity = {"bundleId": re.sub(r"^com\.apple\.xcode\.dsym\.", "", str(info["CFBundleIdentifier"])),
+                            "version": info.get("CFBundleShortVersionString"), "build": info.get("CFBundleVersion")}
+        if not uuids:
+            raise ValueError("no dSYM with a binary UUID in it (is this a release's dSYMs zip?)")
+        named = RELEASE_ZIP.match(name)
+        release = f"{named['version']}-{named['platform']}" if named else hashlib.sha256("".join(sorted(uuids)).encode()).hexdigest()[:12]
+        bundle_id = identity.get("bundleId") or (named["app"] if named else "unknown")
+        slot_name = re.sub(r"[^A-Za-z0-9._-]", "-", bundle_id).strip(".") + "@release-" + re.sub(r"[^A-Za-z0-9._-]", "-", release)
+        slot = os.path.join(dsyms_dir, slot_name)
+        if os.path.exists(slot):
+            try:
+                with open(os.path.join(slot, "uuids.json")) as handle:
+                    kept = json.load(handle).get("uuids", {})
+            except (OSError, ValueError, AttributeError):
+                kept = None
+            same = kept is not None and {u: i.get("sha256") for u, i in kept.items()} == {u: i["sha256"] for u, i in uuids.items()}
+            if not same:
+                raise ValueError(f"{slot} already holds a different symbol set; nothing was changed")
+            return f"{name}: already kept as {slot_name} ({len(uuids)} UUID{'s' if len(uuids) != 1 else ''})"
+        record = {"format": "apparition-symbols/1", "buildId": None, "keyId": None, "bundleId": bundle_id, "device": None,
+                  "build": identity.get("build"), "version": identity.get("version") or (named["version"] if named else None),
+                  "platform": named["platform"] if named else None, "configuration": "Release",
+                  "release": named["version"] if named else None, "source": name,
+                  "archivedAt": int(time.time()), "uuids": uuids}
+        with open(os.path.join(stage, "uuids.json"), "w") as handle:
+            json.dump(record, handle, indent=2)
+        os.chmod(stage, 0o755)
+        os.rename(stage, slot)
+        return f"{name}: kept {len(uuids)} UUID{'s' if len(uuids) != 1 else ''} as {slot_name}"
+    finally:
+        # Gone already when it became the slot.
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def import_dsyms(zips, dsyms_dir, out=sys.stdout, err=sys.stderr):
+    """Imports each zip; returns the exit status (1 when any failed, the others still done)."""
+    status = 0
+    for path in zips:
+        try:
+            print(import_release(path, dsyms_dir), file=out)
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            print(f"{os.path.basename(path)}: {error}", file=err)
+            status = 1
+    return status
 
 
 def text_vmaddr(dwarf):
@@ -248,6 +363,13 @@ def render(path, show_all, known, out=sys.stdout):
 
 
 def main():
+    if sys.argv[1:2] == ["import-dsyms"]:
+        parser = argparse.ArgumentParser(prog="debugtrace-symbolicate import-dsyms",
+                                         description="Keep the dSYMs of public release zips in the symbol archive.")
+        parser.add_argument("zips", nargs="+", metavar="dSYMs.zip", help="<App>-<version>-<platform>-dSYMs.zip, as a release attaches them")
+        parser.add_argument("--dsyms", default=DEFAULT_DSYMS, help=f"dSYM archive (default {DEFAULT_DSYMS})")
+        args = parser.parse_args(sys.argv[2:])
+        sys.exit(import_dsyms(args.zips, args.dsyms))
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("target", help="trace id, trace folder, or a crashes/<id>.json file")
     parser.add_argument("--all", action="store_true", help="print every thread, not only the blamed one")

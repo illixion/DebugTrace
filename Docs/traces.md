@@ -99,6 +99,13 @@ Turn it off with `collectsDiagnostics: false`.
   the Git SHA in `CFBundleVersion`. Each `uuids.json` maps binary UUIDs to archived DWARF
   files. A later build never removes an earlier build's symbols, including reports delayed
   across several updates. Legacy `<bundleId>@<device>` and `.previous` slots are still read.
+  **A public release has no build ID**, so its symbols are imported:
+  `debugtrace-symbolicate import-dsyms <App>-<version>-<platform>-dSYMs.zip...` (the zips a release
+  attaches; `apparition crash-reports import-dsyms` runs it) unpacks each zip into its own set,
+  `<bundleId>@release-<version>-<platform>/`, with the same `uuids.json` (`buildId` null, plus
+  `version`, `release` and `source`). The archive is read by binary UUID, and signing a copy on a
+  device doesn't change the UUID, so one import covers every copy of that release. Importing a
+  zip again changes nothing, and a set is never replaced.
   Symbol copies use APFS cloning when possible. Development `--no-deploy` builds are archived
   too, so source-feed and remote-test artifacts have symbols before installation. Distribution
   and sign-only builds are excluded. Archives currently have no automatic pruning; retention
