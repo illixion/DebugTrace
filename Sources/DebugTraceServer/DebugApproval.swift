@@ -56,7 +56,7 @@ final class DebugApprovals {
     private var declinesSinceOffer = 0
     private var silencedUntil: Date?
     /// Clients the person allowed to patch code or capture the screen for a while, and until when.
-    /// Keyed by purpose and client name, so a window for one kind covers nothing else.
+    /// Keyed by purpose and client (its credential, else its name), so a window for one kind covers nothing else.
     private var allowedUntil: [String: Date] = [:]
     private let now: @Sendable () -> Date
 
@@ -79,18 +79,34 @@ final class DebugApprovals {
         return silencedUntil
     }
 
+    /// What answers are kept under: the credential a transport proved, else the
+    /// name the client gave. Names have their control characters stripped
+    /// (`clientName`), so a name can never spell a credential's key.
+    nonisolated static func identity(name: String, credential: String?) -> String {
+        credential.map { "\u{1}credential:\($0)" } ?? name
+    }
+
     /// Whether `client` may be served. Waits up to `timeout` for the person at
     /// the device, including for prompts ahead of its own.
-    func allowed(_ name: String, appName: String, purpose: DebugApprovalRequest.Purpose = .access,
+    ///
+    /// `credential` names the secret a transport proved the caller holds (a
+    /// paired computer's). Answers are then kept under it, not under `name`,
+    /// which is only what the prompt shows: another client using the same name
+    /// gets nothing from them. `enrolled` says that credential's enrollment
+    /// already allowed debug access, so that question is not asked again.
+    func allowed(_ name: String, credential: String? = nil, enrolled: Bool = false, appName: String,
+                 purpose: DebugApprovalRequest.Purpose = .access,
                  detail: String? = nil, timeout: Duration) async -> Answer {
         if case .allowAll = mode { return .allowed }
+        let identity = Self.identity(name: name, credential: credential)
+        if purpose == .access, enrolled, credential != nil { return .allowed }
         // Patching is its own question, asked for every patch: allowing a client
         // to read says nothing about letting it run code, and neither an allow
         // nor a decline carries over to the next patch. Each call gets a key of
         // its own, so two patches sent together are two prompts, never one answer.
-        let client = purpose == .access ? name : "\(purpose):\(UUID().uuidString)"
-        // Patching and screen capture can be allowed for a while, per client name, instead of per call.
-        if allowedForAWhile(name, purpose) { return .allowed }
+        let client = purpose == .access ? identity : "\(purpose):\(UUID().uuidString)"
+        // Patching and screen capture can be allowed for a while, per client, instead of per call.
+        if allowedForAWhile(identity, purpose) { return .allowed }
         if purpose == .access, let decision = decided[client] { return decision ? .allowed : .declined }
         if purpose == .access, (defaults.stringArray(forKey: rememberedKey) ?? []).contains(client) {
             decided[client] = true
@@ -99,7 +115,7 @@ final class DebugApprovals {
         if purpose == .access, pending[client] == nil, let silence { return .silenced(until: silence) }
         let task = pending[client] ?? {
             let task = Task { @MainActor [weak self] () -> Answer in
-                await self?.prompt(client, name: name, appName: appName, purpose: purpose, detail: detail) ?? .declined
+                await self?.prompt(client, name: name, identity: identity, appName: appName, purpose: purpose, detail: detail) ?? .declined
             }
             pending[client] = task
             return task
@@ -120,13 +136,13 @@ final class DebugApprovals {
         return answer
     }
 
-    private func allowedForAWhile(_ name: String, _ purpose: DebugApprovalRequest.Purpose) -> Bool {
-        guard purpose != .access, let until = allowedUntil["\(purpose):\(name)"] else { return false }
+    private func allowedForAWhile(_ identity: String, _ purpose: DebugApprovalRequest.Purpose) -> Bool {
+        guard purpose != .access, let until = allowedUntil["\(purpose):\(identity)"] else { return false }
         return until > now()
     }
 
     /// One client's turn at the screen, queued behind any prompt already up.
-    private func prompt(_ client: String, name: String, appName: String,
+    private func prompt(_ client: String, name: String, identity: String, appName: String,
                         purpose: DebugApprovalRequest.Purpose, detail: String?) async -> Answer {
         await takeTurn()
         defer { endTurn() }
@@ -136,7 +152,7 @@ final class DebugApprovals {
         // behind no stack of prompts. The next request asks afresh.
         guard waiting[client, default: 0] > 0 else { return .waiting }
         // An answer of "for 15 minutes" to a prompt ahead of this one covers it too.
-        if allowedForAWhile(name, purpose) { return .allowed }
+        if allowedForAWhile(identity, purpose) { return .allowed }
         let request = DebugApprovalRequest(client: name, appName: appName, purpose: purpose, detail: detail)
         let decision: DebugApprovalDecision
         let chime = chimeWhilePrompting(DebugApprovalChime.Kind(purpose))
@@ -152,7 +168,7 @@ final class DebugApprovals {
         if purpose != .access {
             if decision == .allowForAWhile {
                 let (seconds, _) = DebugApprovalDecision.allowanceWindow.components
-                allowedUntil["\(purpose):\(name)"] = now().addingTimeInterval(Double(seconds))
+                allowedUntil["\(purpose):\(identity)"] = now().addingTimeInterval(Double(seconds))
             }
             return decision == .deny ? .declined : .allowed
         }

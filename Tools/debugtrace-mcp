@@ -36,6 +36,18 @@ advertising, Bonjour can reattach it to the original launch record by its
 build key id. This preserves the build's injection metadata without listing a
 server that is no longer advertising.
 
+A third way is a pairing. A copy of an app from its public release has no
+build token, but may offer "Allow debugging from a computer" in its Settings
+(RAVESDK's RAVEDebugAccess). `debugtrace-mcp pair` finds such an app while its
+pairing screen is open, shows six digits to compare with the device, and
+stores the pairing once the person taps Allow there (`pair --host <address or
+tailnet name>` for a device Bonjour can't find; `paired` lists them, `forget
+<app>` removes one). A paired app is then listed like any other and reached
+over TLS with a key only that app and this Mac hold. The pairing and that
+channel are done by RAVESDK's `Tools/rave-debug`, which this tool starts
+(this file is dependency-free Python and can't do either); it is found beside
+this checkout (../RAVESDK), or at $DEBUGTRACE_PAIR_HELPER.
+
 `debugtrace-mcp discover` prints what is found, as JSON (tokens left out),
 for other tools on this Mac such as the Apparition Store page.
 
@@ -49,8 +61,10 @@ import base64
 import hashlib
 import hmac
 import json
+import atexit
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -61,6 +75,8 @@ import urllib.request
 
 STATE_DIR = os.path.expanduser(os.environ.get("DEBUGTRACE_STATE_DIR", "~/.local/state/debugtrace"))
 SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")
+# Apps this Mac was paired with on the device (RAVEDebugAccess): one record each, written by the helper.
+PAIRED_DIR = os.path.join(STATE_DIR, "paired")
 TOKEN_FILE = os.path.expanduser(os.environ.get("DEBUGTRACE_TOKEN_FILE", "~/.config/debugtrace/token"))
 KEY_DIR = os.path.expanduser(os.environ.get("DEBUGTRACE_KEY_DIR") or os.path.join(
     os.environ.get("XDG_STATE_HOME") or "~/.local/state", "debugtrace", "keys"))
@@ -494,7 +510,94 @@ def all_sessions():
                 sessions.append(merged)
             else:
                 sessions.append(found)
+    return sessions + paired_sessions()
+
+
+def pair_helper():
+    """RAVESDK's `rave-debug`, the Mac half of a pairing. This tool is dependency-free
+    Python and can't do the key agreement or TLS-PSK itself, so the helper pairs, and
+    then carries this tool's plain HTTP to the app over the paired channel."""
+    configured = os.environ.get("DEBUGTRACE_PAIR_HELPER")
+    if configured:
+        return configured if os.access(configured, os.X_OK) else None
+    sibling = os.path.normpath(os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                            "..", "..", "RAVESDK", "Tools", "rave-debug"))
+    return sibling if os.access(sibling, os.X_OK) else None
+
+
+def paired_sessions():
+    """Apps the person at the device paired with this Mac (six digits compared there).
+    Read from the records alone: listing reaches no app and starts no helper, and the
+    record's key never leaves the helper."""
+    sessions = []
+    try:
+        names = sorted(os.listdir(PAIRED_DIR))
+    except OSError:
+        return sessions
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(PAIRED_DIR, name)) as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        host_id = record.get("hostID") if isinstance(record, dict) else None
+        if not isinstance(host_id, str) or not host_id:
+            continue
+        # The app names itself "<app> on <device>".
+        app_name, _, device = str(record.get("name") or "A paired app").partition(" on ")
+        sessions.append({"appName": app_name, "bundleId": None, "device": device or None, "startedAt": None,
+                         "source": "paired", "paired": host_id, "attachable": True})
     return sessions
+
+
+PROXY_START_SECONDS = 900
+_proxies = {}
+
+
+def _stop_proxies():
+    # Each one is a process this tool started; it also stops by itself when our end of its input closes.
+    for running in _proxies.values():
+        try:
+            running["process"].terminate()
+        except OSError:
+            pass
+
+
+atexit.register(_stop_proxies)
+
+
+def paired_endpoint(session):
+    """Where to send a paired app's requests: a loopback proxy the helper runs, started
+    on first use and kept for this tool's lifetime. It wants a token of its own."""
+    host_id = session["paired"]
+    running = _proxies.get(host_id)
+    if not running or running["process"].poll() is not None:
+        helper = pair_helper()
+        if not helper:
+            raise ToolError(f"{session.get('appName')} is paired with this Mac, but the pairing helper is missing",
+                            "it is RAVESDK's Tools/rave-debug: check out RAVESDK beside DebugTrace, or set "
+                            "DEBUGTRACE_PAIR_HELPER to it")
+        try:
+            process = subprocess.Popen([helper, "proxy", host_id], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.DEVNULL)
+        except OSError as error:
+            raise ToolError(f"could not start the pairing helper: {error}", f"run `{helper} proxy {host_id}` to see why")
+        # Its first line says where it listens. The first run builds the helper, which takes a while.
+        line = b""
+        if select.select([process.stdout], [], [], PROXY_START_SECONDS)[0]:
+            line = process.stdout.readline()
+        try:
+            started = json.loads(line)
+            running = {"process": process, "url": f"http://127.0.0.1:{int(started['port'])}", "token": started["token"]}
+        except (ValueError, KeyError, TypeError):
+            process.terminate()
+            raise ToolError(f"the pairing helper did not start for {session.get('appName')}",
+                            f"run `{helper} proxy {host_id}` to see why; `{helper} list` shows the pairings")
+        _proxies[host_id] = running
+    # The proxy is on this Mac's loopback, so its token goes as a plain bearer.
+    return dict(session, url=running["url"], token=running["token"], proof=False)
 
 
 def live_sessions():
@@ -516,6 +619,11 @@ def describe(session):
                 described["inject"]["note"] = "native entry boundaries; `inject` attaches Apparition as its debugger for each patch"
         except (OSError, ValueError):
             pass
+    elif session.get("source") == "paired":
+        described["note"] = ("paired with this Mac on the device: reached over an encrypted channel while the app is "
+                             "open with debugging from a computer allowed")
+        described["inject"] = {"ready": False, "note": "a paired copy can't be live-patched: that needs a build "
+                                                       "from build-and-sign --inject"}
     elif session.get("source") == "bonjour":
         described["inject"] = {"ready": "unknown", "note": "attached without a launch record; `inject` finds out when called, "
                                                            "and rebuilds and relaunches it with --inject if it has to"}
@@ -532,6 +640,9 @@ def resolve(app):
             raise ToolError("no app is running with its debug server",
                             "open a dev build signed by build-and-sign on a device on this network, or launch one "
                             "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`", "not-running")
+        # A pairing is listed whether or not its app is open, so an app that was
+        # launched here is what an unnamed call means.
+        sessions = [s for s in sessions if s.get("source") != "paired"] or sessions
         if len(sessions) == 1:
             return sessions[0]
         names = ", ".join(s.get("appName") or s.get("bundleId") for s in sessions)
@@ -600,6 +711,11 @@ def resolve(app):
 
     exact = [s for s in sessions if wanted in keys(s)]
     matches = exact or [s for s in sessions if any(wanted in key for key in keys(s) if key)]
+    if len(matches) > 1:
+        # A dev build and a pairing with the same app: the dev build has the log and live patching.
+        launched = [m for m in matches if m.get("source") != "paired"]
+        if len(launched) == 1:
+            matches = launched
     if len(matches) == 1:
         return matches[0]
     names = ", ".join(s.get("appName") or s.get("bundleId") for s in (matches or sessions))
@@ -640,6 +756,8 @@ def signed_authorization(session, value, method, path, body):
 
 
 def request(session, path, body=None):
+    if session.get("source") == "paired":
+        session = paired_endpoint(session)
     url = session["url"].rstrip("/") + path
     # Shown in the app's "Allow debug access?" prompt.
     headers = {"Accept": "application/json", "X-DebugTrace-Client": CLIENT_NAME}
@@ -660,6 +778,9 @@ def request(session, path, body=None):
     except urllib.error.HTTPError as error:
         return error.code, error.headers.get("Content-Type", ""), error.read()
     except (urllib.error.URLError, OSError) as error:
+        if session.get("source") == "paired":
+            raise ToolError(f"the pairing helper for {session.get('appName')} stopped answering: {getattr(error, 'reason', error)}",
+                            "call again: the helper is restarted on the next request", "not-running")
         raise ToolError(f"{session.get('appName')} did not answer at {session['url']}: {getattr(error, 'reason', error)}",
                         "the app may be suspended or the device asleep; bring it to the foreground, or relaunch with `build-and-sign --run --mcp`",
                         "not-running")
@@ -670,6 +791,9 @@ _verified = set()
 
 def verified(session):
     """The session file says which app is on this port; make sure it still is."""
+    if session.get("source") == "paired":
+        # The pairing's key proves which app answers on every connection: nothing to compare.
+        return session
     key = (session["url"], session.get("startedAt"))
     if key in _verified:
         return session
@@ -712,7 +836,9 @@ def tool_apps(_):
     sessions = all_sessions()
     if not sessions:
         return text_result({"apps": [], "hint": "open a dev build signed by build-and-sign on a device on this network, "
-                                                "or launch one with `build-and-sign --run --mcp`"})
+                                                "or launch one with `build-and-sign --run --mcp`. For a copy of an app "
+                                                "that offers debug access in its Settings, pair this Mac with it: "
+                                                "`debugtrace-mcp pair`"})
     return text_result({"apps": [describe(s) for s in sessions]})
 
 
@@ -1281,6 +1407,15 @@ def main():
             result["reason"] = "not-patchable"
         print(json.dumps(result))
         sys.exit(1 if result.get("isError") else 0)
+    if sys.argv[1:2] in (["pair"], ["paired"], ["forget"]):
+        # Pairing is the helper's: it shows six digits to compare with the device, which
+        # the person does at a terminal (or an agent relays them), never through a tool call.
+        helper = pair_helper()
+        if not helper:
+            sys.exit("debugtrace-mcp: the pairing helper is missing: it is RAVESDK's Tools/rave-debug. Check out "
+                     "RAVESDK beside DebugTrace, or set DEBUGTRACE_PAIR_HELPER to it.")
+        command = {"pair": "pair", "paired": "list", "forget": "forget"}[sys.argv[1]]
+        os.execv(helper, [helper, command] + sys.argv[2:])
     if sys.argv[1:2] == ["discover"]:
         print(json.dumps([describe(s) | {"keyId": s.get("keyId")} for s in all_sessions()], indent=2))
         return

@@ -17,6 +17,13 @@ launch. It starts in a **development** build when either:
 An Xcode run has no credential, so it listens only when asked. A release build (App Store,
 TestFlight) never listens: `requested(...)` and `start()` both refuse.
 
+**An app can also offer the server as a setting** the person turns on, for a copy that no
+launch asked a server of (see [Public builds](#public-builds)):
+`try await DebugTraceServer.start(configuration:)` starts one now and makes it `shared`,
+replacing a `shared` server already running, and `DebugTraceServer.stopShared()` stops it.
+`startIfRequested()` stays the call for launch; the two don't conflict, because a build the
+launch started a server for keeps that one.
+
 - **No Local Network prompt in shipped apps.** The prompt comes from binding the listener.
   build-and-sign adds `NSLocalNetworkUsageDescription` and `NSBonjourServices`
   (`_debugtrace._tcp`) to the Info.plist of the dev builds it signs, only when absent. An app's
@@ -85,7 +92,8 @@ text and locations are personal.
   token in `devicectl` arguments; it uses `DEVICECTL_CHILD_*` for launch settings instead.
   The MCP session record uses that same ledger token, so a session and a later attach agree.
   With neither credential token nor launch token, the server is open.
-- **Approval on the device.** After the token check, each client must be allowed in the app
+- **Approval on the device.** After the token check (or a transport's own, see
+  [Transports](#transports-an-apps-own-listener)), each client must be allowed in the app
   (`Configuration.approval`, `.ask` by default): the first request from a client name
   (`X-DebugTrace-Client`, else the User-Agent) shows "Allow debug access?" with *Allow* (this
   launch), *Always for This Build* (remembered in UserDefaults per `CFBundleVersion`) and
@@ -156,6 +164,81 @@ headset, so it plays a three-note descending mallet chime when shown (the code-c
 `AudioServices` alert sound: an `AVAudioPlayer` activates the app's audio session and **pauses
 music in other apps** (seen on the Vision Pro, even with `mixWithOthers`); an alert sound only
 ducks it.
+
+## Transports: an app's own listener
+
+`Configuration.transports` adds listeners with their own security beside the plain-HTTP one, or
+instead of it with `binding: .none`. A `DebugTraceServer.Transport` is:
+
+- `parameters`, the listener's `NWParameters` (TLS with a pre-shared key per client, say), made
+  afresh for every listener;
+- `ports`, tried in order, kept apart from `Configuration.ports`;
+- `service`, an optional Bonjour record (its type must be in `NSBonjourServices`);
+- `authenticate`, which runs once per connection before any request is read. It reads the
+  transport's own opening message from the connection, exactly its bytes, and returns a
+  `DebugTraceServer.Client` (`id`, `name`, `approved`), or nil to close the connection without an
+  answer.
+
+What a request over a transport gets, and doesn't:
+
+- **No bearer token.** The transport's authentication stands in for it, so `authenticate` must
+  prove the caller holds a secret. Help shows the app to it as it does with the token.
+- **Approval tied to the credential, not to a name.** `Client.id` names the secret the caller
+  proved. Its answers ("Allow", "Don't Allow", "Always for This Build", the 15-minute windows)
+  are kept under that id. The prompt shows `Client.name`, which the app got when it enrolled the
+  client, and ignores `X-DebugTrace-Client`: a request can't rename itself. Two clients with the
+  same name are two clients, and a plain-HTTP client that uses that name gets nothing from
+  either.
+- **`approved: true` skips "Allow debug access?" only.** It says the enrollment was the approval
+  (the person compared a code and tapped Allow). Code changes and screen capture still ask, per
+  call or for 15 minutes, as for anyone.
+- The same server otherwise: endpoints, envelope, MCP, the confidential profile.
+
+A listener's keys are fixed when it is made, so after the set of clients changes call
+`await server.reloadTransports()`: each transport's listener is replaced on the same port.
+`start()` is all or nothing: if a transport can't bind, the plain listener is stopped too, so an
+app that asked for an encrypted transport is never left with only the plain port.
+`transportPorts` has each transport's port; `port` is the plain listener's, nil with
+`binding: .none`. A transport logs `transport <name> ready on port N`, not the plain listener's
+`listening on port N`, which `build-and-sign` reads.
+
+RAVESDK's `RAVEDebugAccess` is the one transport there is: RAVECompanion's six-digit pairing
+with the device as the side that approves, then TLS 1.2 with a pre-shared key per paired
+computer and a proof of which computer it is. DebugTrace can't hold it, because RAVESDK depends
+on DebugTrace. `debugtrace-mcp` reaches such an app through RAVESDK's `Tools/rave-debug`
+(`debugtrace-mcp pair`, then the app is in `apps`).
+
+## Public builds
+
+A copy of an app from its public release (Apparition's IPAs, signed on the device) has no
+credential and no launch environment, so by the rules above it never listens. An app that ships
+outside the App Store can offer the server to the person who installed it, so they can debug
+their own copy from their own Mac. What that takes, in the app:
+
+- **Off by default, and the person's choice each time.** A setting starts the server with
+  `DebugTraceServer.start(configuration:)` and stops it with `stopShared()`. Apparition asks
+  "for an hour" or "until I turn it off" whenever it is turned on.
+- **Encrypted by default.** `binding: .none` plus the paired transport: no plain-HTTP port, no
+  bearer token on the network, and each computer has its own key the person can remove.
+- **A password only as an advanced option, over Tailscale.** `binding: .network` with
+  `authentication: .token(<password>)` is the plain-HTTP server as dev builds run it: on a LAN
+  the password and every reply cross in clear. Generate it, never let the person choose it, and
+  keep it in the Keychain as this-device-only.
+- **Token precedence.** A launch `DEBUGTRACE_TOKEN`, then a credential's `CommandToken`, then
+  the app's own password: a dev build keeps working exactly as before, because
+  `startIfRequested()` has already started its server and the setting leaves that one alone.
+- **Privacy mode is the person's too.** `DebugTrace.setPrivacy(.release)` while the server runs
+  keeps the system log, screen capture and all but release-safe snapshot entries from connected
+  computers, and needs `allowedInRelease: true`. Log lines never carry private values to a
+  client in either mode, and an endpoint called by name answers in full in both: the mode does
+  not make a personal query content-free, so mark `releaseSafe` honestly and keep personal state
+  out of what a default-on query returns.
+- **Bonjour.** Declare the transport's service types (`RAVEDebugAccessProtocol.bonjourServices`)
+  and, for the password listener, `_debugtrace._tcp` in the app's own Info.plist: nothing signs
+  a public copy with build-and-sign to add them. Both records name nothing.
+- **Reports are separate.** A trace for a public issue tracker is staged with
+  `DebugTraceCaptureOptions.report` and encrypted to the maintainer
+  ([traces.md](traces.md)); it needs no server.
 
 ## Confidential profile
 

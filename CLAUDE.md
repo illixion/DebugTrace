@@ -18,7 +18,7 @@ up in all three. That is the whole design.
 | `DebugTraceUI` | `Sources/DebugTraceUI` | `DebugTraceView`/`DebugTraceButton`, `DebugApprovalWindow`, `DebugPatchRefresh` (`@PatchRefresh` and friends) |
 | `DebugTraceServer` | `Sources/DebugTraceServer` | HTTP + MCP listener, approval, `_profile` (`DebugProfiler` over the C walker `DebugTraceSampler`), `_screenshot`/`_screen` (`DebugScreenCapture`), patch-runtime loader |
 | `DebugTraceInject` | `Sources/DebugTraceInject` | `_inject` / `_patches`: loads a signed patch dylib. Embedded by `build-and-sign --inject`, never linked by apps. |
-| `debugtrace-mcp` | `Tools/debugtrace-mcp` | the `apps` MCP server every agent uses (stdio, no dependencies): `apps`, `help`, `call`, `trace`, `inject` |
+| `debugtrace-mcp` | `Tools/debugtrace-mcp` | the `apps` MCP server every agent uses (stdio, no dependencies): `apps`, `help`, `call`, `trace`, `inject`; `pair` / `paired` / `forget` hand to RAVESDK's `Tools/rave-debug` for apps that offer debug access as a setting |
 | `debugtrace-symbolicate` | `Tools/debugtrace-symbolicate` | resolves MetricKit and .ips reports against immutable per-build dSYMs; also reads legacy app/device slots |
 | `debugtrace-decrypt` | `Tools/debugtrace-decrypt` | makes the key pair for encrypted `.trace` reports and opens them (Swift package over DebugTrace) |
 | `debugtrace-inject` | `Tools/debugtrace-inject` | patch pipeline: the Python driver `debugtrace-inject` and the SwiftSyntax `Rewriter/` |
@@ -34,7 +34,7 @@ Tests: `Tests/DebugLogTests` (also run on Linux), `Tests/DebugTraceTests`, `…S
 | Briefing an agent to integrate an app | [delegating-an-integration.md](Docs/delegating-an-integration.md) |
 | `DebugLog` (the facility: emitters, sinks, which product to link), `DebugLogger`, privacy levels, release mode | [logging-and-privacy.md](Docs/logging-and-privacy.md) |
 | Endpoint design rules, the envelope, MCP | [endpoints.md](Docs/endpoints.md) |
-| When the server runs, tokens, approval, Bonjour, confidential profile | [server-and-security.md](Docs/server-and-security.md) |
+| When the server runs, tokens, approval, Bonjour, transports, public builds, confidential profile | [server-and-security.md](Docs/server-and-security.md) |
 | `_screenshot`, `_screen` and the other ways to inspect a broken app | [inspecting-a-running-app.md](Docs/inspecting-a-running-app.md) |
 | `inject`, the rewriter, SwiftUI refresh | [live-patching.md](Docs/live-patching.md) |
 | Trace layout, signing, upload | [traces.md](Docs/traces.md) |
@@ -53,7 +53,8 @@ Each is explained in the page named; this is the checklist.
 - **`DebugTrace.mark`/`begin`/`end` stay synchronous and lock-guarded**; `DebugSurface` and the server stay `@MainActor` ([design.md](Docs/design.md)).
 - **Keep the `listening on port N` wording and the markers `DEBUGTRACE_STDERR`, `DEBUGTRACE_SERVER`**: `build-and-sign` greps for them ([server-and-security.md](Docs/server-and-security.md)).
 - **Nothing a stranger can read may identify the app, build or device** (Bonjour, unauthenticated `GET /`).
-- **Listing apps sends no request to any app** (`apps` reads records only; a test enforces it).
+- **Listing apps sends no request to any app** (`apps` reads records only; a test enforces it), and starts no pairing helper.
+- **A transport's client is the credential it proved, never the name a request gives**: approvals are kept under `Client.id` ([server-and-security.md](Docs/server-and-security.md)).
 - **The trace wire formats change only together with the Apparition Store (`store/` in the Apparition repo)** ([traces.md](Docs/traces.md)).
 - **A patch applies all or nothing**; `inject` says "rebuild" for anything a patch cannot do ([live-patching.md](Docs/live-patching.md)).
 - **A new endpoint's `releaseSafe` is a decision**: only data with no personal content.

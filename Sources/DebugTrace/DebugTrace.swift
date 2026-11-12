@@ -104,6 +104,22 @@ public enum DebugTrace {
 
     public static var privacy: DebugPrivacyMode { configuration.privacy }
 
+    /// Changes the privacy mode while the app runs, for an app that offers it
+    /// as a setting. It applies to lines logged from now on: lines already in
+    /// the buffer stay as they were stored, so switching to `.release` does
+    /// not withdraw private values kept earlier, and switching to
+    /// `.development` cannot bring back ones that were never kept. Traces,
+    /// snapshots and the debug server read the mode per request.
+    public static func setPrivacy(_ privacy: DebugPrivacyMode) {
+        let capturesDebug = state.withLock { state -> Bool? in
+            state.configuration.privacy = privacy
+            return state.configuration.capturesDebug
+        }
+        DebugLogHub.shared.privacyMode = privacy
+        DebugLogBuffer.shared.mode = privacy
+        DebugLogBuffer.shared.capturesDebug = capturesDebug ?? (privacy == .development)
+    }
+
     /// The bundle's embedded credential, if build-and-sign put one there.
     public static var credential: DebugTraceCredential? {
         state.withLock { $0.credential }

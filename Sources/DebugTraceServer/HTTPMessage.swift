@@ -14,6 +14,9 @@ struct HTTPRequest: Sendable {
     /// Whether the connection came from this device's own loopback interface. Set by the server
     /// from the connection, never parsed from the request.
     var fromLoopback = false
+    /// Who a transport established the caller to be (`DebugTraceServer.Transport`). Nil on the
+    /// plain-HTTP listener. Set by the server from the connection, never parsed from the request.
+    var client: DebugTraceServer.Client?
 
     func header(_ name: String) -> String? { headers[name.lowercased()] }
 }

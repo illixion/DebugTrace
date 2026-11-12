@@ -114,6 +114,13 @@ over the server, and the same traces are meant for App Store user support.
   App Store or TestFlight install (no embedded provisioning profile, or a Mac App Store
   receipt) is release. Detection fails safe: anything not provably a development build is
   release.
+- **The mode can change while the app runs.** `DebugTrace.setPrivacy(_:)` sets it for an app
+  that offers it as a setting (Apparition, while its debug server is on). It applies to lines
+  logged from then on: lines already in the buffer stay as they were stored, so going to
+  `.release` does not withdraw private values kept earlier (they were only ever for the
+  device's own screen), and going to `.development` can't bring back ones never kept. Traces,
+  snapshots and the server read the mode per request; the server refuses screen capture in
+  `.release` per call for the same reason.
 - **`includesSystemLog: false` keeps the unified log in the app entirely**, in development
   too: no `system-log.txt` in traces, and `_logs source=system` is refused. Set it when a
   linked framework may log people (RegentChat does, for LiveKit's participant and room

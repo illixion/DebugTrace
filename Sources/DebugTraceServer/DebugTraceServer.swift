@@ -45,6 +45,67 @@ public final class DebugTraceServer {
         case loopback
         /// Wi-Fi, Ethernet and VPN interfaces (Tailscale); never cellular.
         case network
+        /// No plain-HTTP listener at all: the server answers only on its
+        /// `transports`. For an app whose clients must come in encrypted.
+        case none
+    }
+
+    /// Who is calling, as a `Transport` established it: the holder of one
+    /// credential (a paired computer), not a name the request chose for
+    /// itself. Approval is tied to `id`.
+    public struct Client: Sendable, Equatable {
+        /// Names the credential. Stable for as long as the credential exists.
+        public var id: String
+        /// What the person at the device called this client, or agreed to
+        /// when they enrolled it. Shown in prompts.
+        public var name: String
+        /// The enrollment itself allowed debug access (the person compared a
+        /// code and tapped Allow), so "Allow debug access?" is not asked
+        /// again. Code changes and screen capture still ask.
+        public var approved: Bool
+
+        public init(id: String, name: String, approved: Bool) {
+            self.id = id
+            self.name = name
+            self.approved = approved
+        }
+    }
+
+    /// An extra listener the app supplies: its own `NWParameters` (TLS with a
+    /// pre-shared key per paired computer, say) and a check that runs on every
+    /// connection before any request is read and says who is calling.
+    ///
+    /// A request that arrives over a transport needs no bearer token: the
+    /// transport's own authentication stands in for it. Everything after that
+    /// is the same server: the same endpoints, envelope and prompts.
+    public struct Transport: Sendable {
+        /// For logs and `transportPorts`: "paired".
+        public var name: String
+        /// Tried in order until one binds. Keep it apart from
+        /// `Configuration.ports`, so neither listener takes the other's.
+        public var ports: ClosedRange<UInt16>
+        /// Made afresh for every listener, so a changed key set takes effect
+        /// at `reloadTransports()`. Network.framework fixes a listener's
+        /// pre-shared keys when it is made.
+        public var parameters: @Sendable () -> NWParameters
+        /// A Bonjour record for the listener. Its type must be in the app's
+        /// `NSBonjourServices`. Nil: unadvertised.
+        public var service: (@Sendable () -> NWListener.Service?)?
+        /// Runs once per connection, before the request is read. Reads the
+        /// transport's own opening message from the connection (exactly its
+        /// bytes: the request follows on the same connection) and returns who
+        /// is calling. Nil closes the connection without an answer.
+        public var authenticate: @Sendable (NWConnection) async -> Client?
+
+        public init(name: String, ports: ClosedRange<UInt16>, parameters: @escaping @Sendable () -> NWParameters,
+                    service: (@Sendable () -> NWListener.Service?)? = nil,
+                    authenticate: @escaping @Sendable (NWConnection) async -> Client?) {
+            self.name = name
+            self.ports = ports
+            self.parameters = parameters
+            self.service = service
+            self.authenticate = authenticate
+        }
     }
 
     public enum Authentication: Sendable {
@@ -110,6 +171,9 @@ public final class DebugTraceServer {
         /// Nil keeps the debug surface's ("<app> debug", start with `_info`).
         public var mcpServerName: String?
         public var mcpInstructions: String?
+        /// Extra listeners with their own security, beside (or, with
+        /// `binding: .none`, instead of) the plain-HTTP one. See `Transport`.
+        public var transports: [Transport]
 
         public static let defaultPorts: ClosedRange<UInt16> = 8642...8691
 
@@ -119,7 +183,8 @@ public final class DebugTraceServer {
                     redactsResponses: Bool = true, allowedInRelease: Bool = false, advertises: Bool = true,
                     approval: DebugApproval = .ask, approvalTimeout: Duration = .seconds(60),
                     approvalSound: Bool = true, loadsPatchRuntime: Bool = true, confidential: Bool = false,
-                    addsDiagnostics: Bool = true, mcpServerName: String? = nil, mcpInstructions: String? = nil) {
+                    addsDiagnostics: Bool = true, mcpServerName: String? = nil, mcpInstructions: String? = nil,
+                    transports: [Transport] = []) {
             self.ports = ports
             self.binding = binding
             self.authentication = authentication
@@ -135,13 +200,17 @@ public final class DebugTraceServer {
             self.addsDiagnostics = addsDiagnostics
             self.mcpServerName = mcpServerName
             self.mcpInstructions = mcpInstructions
+            self.transports = transports
         }
     }
 
     public let surface: DebugSurface
     public let configuration: Configuration
+    /// The plain-HTTP listener's port. Nil while stopped, and with `binding: .none`.
     public private(set) var port: UInt16?
-    public var isRunning: Bool { listener != nil }
+    public var isRunning: Bool { listener != nil || transportListeners.values.contains { $0.listener != nil } }
+    /// The port each running transport bound, by `Transport.name`.
+    public var transportPorts: [String: UInt16] { transportListeners.compactMapValues(\.port) }
 
     let token: String?
     /// Lifecycle lines go to the app's log like any other, with the port
@@ -151,6 +220,12 @@ public final class DebugTraceServer {
     /// The port the last listener held, tried first on a restart so clients'
     /// recorded URLs keep working.
     private var lastPort: UInt16?
+    private struct TransportListener {
+        var listener: NWListener?
+        var port: UInt16?
+        var lastPort: UInt16?
+    }
+    private var transportListeners: [String: TransportListener] = [:]
     private let queue = DispatchQueue(label: "DebugTraceServer")
     private lazy var mcp = MCPHandler(server: self)
     private lazy var approvals = DebugApprovals(mode: configuration.approval, playsSound: configuration.approvalSound)
@@ -281,14 +356,44 @@ public final class DebugTraceServer {
         server.startInBackground()
     }
 
+    /// Starts a server over `surface` now, whatever the launch asked for, and
+    /// makes it `shared`: for an app that offers debugging as a setting the
+    /// person turns on (Apparition's "Allow debugging from a computer"). A
+    /// `shared` server already running is stopped first, so calling this again
+    /// with a new configuration replaces it. Throws what `start()` throws, and
+    /// then leaves `shared` nil.
+    @discardableResult
+    public static func start(configuration: Configuration, surface: DebugSurface = .shared) async throws -> DebugTraceServer {
+        stopShared()
+        let server = DebugTraceServer(surface: surface, configuration: configuration)
+        try await server.start()
+        // A second caller may have started one while this one was binding.
+        shared?.stop()
+        shared = server
+        return server
+    }
+
+    /// Stops `shared` and forgets it. Does nothing when no server runs.
+    public static func stopShared() {
+        shared?.stop()
+        shared = nil
+    }
+
     /// How long a client has to finish sending its request.
     nonisolated static let requestReadTimeoutSeconds: Double = 60
 
     /// Starts listening on the first free port in `configuration.ports` and
     /// returns it.
+    /// With `binding: .none` there is no plain-HTTP port: the result is then
+    /// the first transport's (`transportPorts` has each).
     @discardableResult
     public func start() async throws -> UInt16 {
-        if let port, listener != nil { return port }
+        if isRunning { return port ?? transportPorts.values.min() ?? 0 }
+        stopped = false
+        if configuration.binding == .none, configuration.transports.isEmpty {
+            throw DebugError(.unavailable, "nothing to listen on: binding is .none and no transport is configured",
+                             hint: "give Configuration a transport, or a binding of .network or .loopback")
+        }
         if DebugTrace.privacy == .release && !configuration.allowedInRelease {
             throw DebugError(.forbidden, "the debug server does not run in release builds",
                              hint: "set Configuration.allowedInRelease, or capture a trace from the app instead")
@@ -304,15 +409,45 @@ public final class DebugTraceServer {
         } else if ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"] != nil {
             log.log("DebugTraceServer: ignoring DEBUGTRACE_SCREEN_CAPTURE: it applies only to a loopback server on macOS")
         }
+        do {
+            if configuration.binding != .none { try await listenPlain() }
+            for transport in configuration.transports { try await listen(transport) }
+        } catch {
+            // Half a server is worse than none: a caller that asked for an
+            // encrypted transport must not be left with only the plain port.
+            stop()
+            throw error
+        }
+        return port ?? transportPorts.values.min() ?? 0
+    }
+
+    private func listenPlain() async throws {
+        if listener != nil { return }
         let candidates = (lastPort.map { [$0] } ?? []) + configuration.ports.filter { $0 != lastPort }
         for candidate in candidates {
             do {
-                let bound = try await listen(on: candidate)
+                let parameters = NWParameters.tcp
+                switch configuration.binding {
+                case .loopback: parameters.requiredInterfaceType = .loopback
+                case .network: parameters.prohibitedInterfaceTypes = [.cellular]
+                case .none: return
+                }
+                let info = Bundle.main.infoDictionary
+                var service: NWListener.Service?
+                if configuration.advertises, Self.declaresBonjourService(info) {
+                    // The instance name is as opaque as the record: the app's own name
+                    // would announce it to everyone on the network.
+                    let nonce = Self.randomNonce()
+                    service = NWListener.Service(name: "debugtrace-\(nonce.prefix(8))", type: Self.serviceType,
+                                                 txtRecord: NWTXTRecord(Self.txtRecord(token: token, nonce: nonce)))
+                }
+                let (listener, bound) = try await open(parameters, on: candidate, service: service, transport: nil)
+                self.listener = listener
                 port = bound
                 lastPort = bound
                 let auth = token == nil ? "no token" : "bearer token required"
                 log.notice("listening on port \(bound, privacy: .public) (\(auth, privacy: .public)) — \(Self.localAddresses().joined(separator: ", "))")
-                return bound
+                return
             } catch NWError.posix(.EADDRINUSE) {
                 continue
             } catch {
@@ -326,45 +461,75 @@ public final class DebugTraceServer {
                          hint: "other apps' debug servers hold them; stop one (each bas --mcp launch runs one)")
     }
 
-    private func listen(on candidate: UInt16) async throws -> UInt16 {
-        let parameters = NWParameters.tcp
+    /// Starts one transport's listener on the first free port of its range,
+    /// or on `only` and nowhere else.
+    private func listen(_ transport: Transport, only: UInt16? = nil) async throws {
+        if transportListeners[transport.name]?.listener != nil { return }
+        let last = transportListeners[transport.name]?.lastPort
+        let candidates = only.map { [$0] } ?? (last.map { [$0] } ?? []) + transport.ports.filter { $0 != last }
+        for candidate in candidates {
+            do {
+                let (listener, bound) = try await open(transport.parameters(), on: candidate,
+                                                        service: transport.service?(), transport: transport)
+                transportListeners[transport.name] = TransportListener(listener: listener, port: bound, lastPort: bound)
+                // Not the plain listener's "listening on port" wording, which
+                // build-and-sign reads the HTTP port from.
+                log.notice("transport \(transport.name, privacy: .public) ready on port \(bound, privacy: .public)")
+                return
+            } catch NWError.posix(.EADDRINUSE) {
+                continue
+            } catch {
+                log.error("transport \(transport.name, privacy: .public) failed to start: \(String(describing: error), privacy: .public)")
+                throw error
+            }
+        }
+        if only != nil { throw NWError.posix(.EADDRINUSE) }
+        let range = "\(transport.ports.lowerBound)-\(transport.ports.upperBound)"
+        log.error("transport \(transport.name, privacy: .public) failed to start: every port in \(range, privacy: .public) is in use")
+        throw DebugError(.unavailable, "every port in \(range) is in use",
+                         hint: "another app's debug transport holds them; stop one")
+    }
+
+    /// Makes a listener, wires its connections to the server and waits until
+    /// it is ready. `transport` nil: the plain-HTTP listener.
+    private func open(_ parameters: NWParameters, on candidate: UInt16, service: NWListener.Service?,
+                      transport: Transport?) async throws -> (NWListener, UInt16) {
         // Rebinding right after a stop must not trip over connections still
         // closing. A port another listener holds is still refused.
         parameters.allowLocalEndpointReuse = true
-        switch configuration.binding {
-        case .loopback: parameters.requiredInterfaceType = .loopback
-        case .network: parameters.prohibitedInterfaceTypes = [.cellular]
-        }
         let requested: NWEndpoint.Port = candidate == 0 ? .any : (NWEndpoint.Port(rawValue: candidate) ?? .any)
         let listener = try NWListener(using: parameters, on: requested)
-        let info = Bundle.main.infoDictionary
-        if configuration.advertises, Self.declaresBonjourService(info) {
-            // The instance name is as opaque as the record: the app's own name
-            // would announce it to everyone on the network.
-            let nonce = Self.randomNonce()
-            listener.service = NWListener.Service(name: "debugtrace-\(nonce.prefix(8))", type: Self.serviceType,
-                                                  txtRecord: NWTXTRecord(Self.txtRecord(token: token, nonce: nonce)))
-        }
-        self.listener = listener
+        listener.service = service
         let maxBody = configuration.maxBodyBytes
         let queue = queue
         listener.newConnectionHandler = { [weak self] connection in
             connection.start(queue: queue)
             // A client that connects and never finishes sending a request
             // would otherwise hold the connection forever. The deadline
-            // covers only that phase: once a request is in, the endpoint's
-            // own `timeout` bounds the handler, however long it is.
+            // covers only that phase (a transport's own opening message
+            // included): once a request is in, the endpoint's own `timeout`
+            // bounds the handler, however long it is.
             let received = OSAllocatedUnfairLock(initialState: false)
             queue.asyncAfter(deadline: .now() + Self.requestReadTimeoutSeconds) {
                 if !received.withLock({ $0 }) { connection.cancel() }
             }
-            Self.receive(on: connection, buffer: Data(), maxBodyBytes: maxBody) { result in
-                received.withLock { $0 = true }
-                Task { @MainActor in self?.dispatch(result, on: connection) }
+            let read: @Sendable (Client?) -> Void = { client in
+                Self.receive(on: connection, buffer: Data(), maxBodyBytes: maxBody) { result in
+                    received.withLock { $0 = true }
+                    Task { @MainActor in self?.dispatch(result, on: connection, client: client) }
+                }
+            }
+            guard let transport else { return read(nil) }
+            Task {
+                // Nobody is told why: an unauthenticated peer learns nothing
+                // from a closed connection.
+                guard let client = await transport.authenticate(connection) else { return connection.cancel() }
+                read(client)
             }
         }
+        let name = transport?.name
         do {
-            return try await withCheckedThrowingContinuation { continuation in
+            let bound: UInt16 = try await withCheckedThrowingContinuation { continuation in
                 let once = OSAllocatedUnfairLock(initialState: false)
                 listener.stateUpdateHandler = { [weak self] state in
                     let outcome: Result<UInt16, any Error>?
@@ -382,31 +547,45 @@ public final class DebugTraceServer {
                         // (across a suspension, or with a failed Bonjour
                         // registration). Without this the server kept
                         // claiming to run on a port that refused everyone.
-                        Task { @MainActor in self?.listenerDied(listener, state) }
+                        Task { @MainActor in self?.listenerDied(listener, state, transport: name) }
                     }
                 }
                 listener.start(queue: queue)
             }
+            return (listener, bound)
         } catch {
             listener.cancel()
-            self.listener = nil
             throw error
         }
     }
 
     /// A running listener failed or was cancelled behind our back: log why
     /// and listen again, on the same port if it is still free. A deliberate
-    /// `stop()` has already cleared `listener`, so it is left alone.
-    private func listenerDied(_ dead: NWListener, _ state: NWListener.State) {
-        guard listener === dead else { return }
-        log.error("listener on port \(self.port ?? 0, privacy: .public) stopped: \(String(describing: state), privacy: .public); restarting")
-        dead.cancel()
-        listener = nil
-        port = nil
+    /// `stop()` has already cleared the listener, so it is left alone.
+    private func listenerDied(_ dead: NWListener, _ state: NWListener.State, transport name: String?) {
+        if let name {
+            guard transportListeners[name]?.listener === dead else { return }
+            log.error("transport \(name, privacy: .public) on port \(self.transportListeners[name]?.port ?? 0, privacy: .public) stopped: \(String(describing: state), privacy: .public); restarting")
+            dead.cancel()
+            transportListeners[name]?.listener = nil
+            transportListeners[name]?.port = nil
+        } else {
+            guard listener === dead else { return }
+            log.error("listener on port \(self.port ?? 0, privacy: .public) stopped: \(String(describing: state), privacy: .public); restarting")
+            dead.cancel()
+            listener = nil
+            port = nil
+        }
         Task {
             try? await Task.sleep(for: .seconds(1))
-            guard listener == nil else { return }
-            try? await start()
+            if let name {
+                guard !stopped, transportListeners[name] != nil, transportListeners[name]?.listener == nil,
+                      let transport = configuration.transports.first(where: { $0.name == name }) else { return }
+                try? await listen(transport)
+            } else {
+                guard listener == nil, !stopped else { return }
+                try? await listenPlain()
+            }
         }
     }
 
@@ -415,10 +594,62 @@ public final class DebugTraceServer {
         Task { try? await start() }
     }
 
+    /// Replaces every transport's listener with a fresh one on the same port,
+    /// so new `Transport.parameters` apply: a computer was paired or removed,
+    /// and Network.framework fixes a listener's keys when it is made.
+    /// A request being answered finishes on its own connection.
+    public func reloadTransports() async {
+        guard !stopped else { return }
+        for transport in configuration.transports {
+            guard let running = transportListeners[transport.name] else { continue }
+            transportListeners[transport.name]?.listener = nil
+            transportListeners[transport.name]?.port = nil
+            if let old = running.listener { await closed(old) }
+            guard !stopped else { return }
+            // The same port, so what clients remembered still works. The old
+            // socket can take a moment to go; the range is the last resort.
+            var back = false
+            if let port = running.port ?? running.lastPort {
+                for _ in 0..<10 where !back {
+                    if (try? await listen(transport, only: port)) != nil { back = true } else { try? await Task.sleep(for: .milliseconds(100)) }
+                }
+            }
+            if !back, (try? await listen(transport)) == nil {
+                log.error("transport \(transport.name, privacy: .public) did not come back after a reload")
+            }
+        }
+    }
+
+    /// Cancels a listener and waits until its socket is closed (or a second passes).
+    private func closed(_ listener: NWListener) async {
+        let queue = queue
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let once = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable () -> Void = {
+                if once.withLock({ done in defer { done = true }; return !done }) { continuation.resume() }
+            }
+            listener.stateUpdateHandler = { state in
+                if case .cancelled = state { finish() }
+            }
+            listener.cancel()
+            queue.asyncAfter(deadline: .now() + 1) { finish() }
+        }
+    }
+
+    /// True between `stop()` and the next `start()`, so a listener that dies
+    /// as it is cancelled is not brought back.
+    private var stopped = false
+
     public func stop() {
+        stopped = true
         listener?.cancel()
         listener = nil
         port = nil
+        for name in Array(transportListeners.keys) {
+            transportListeners[name]?.listener?.cancel()
+            transportListeners[name]?.listener = nil
+            transportListeners[name]?.port = nil
+        }
     }
 
     // MARK: Connections
@@ -443,7 +674,7 @@ public final class DebugTraceServer {
         }
     }
 
-    private func dispatch(_ parsed: HTTPParseResult, on connection: NWConnection) {
+    private func dispatch(_ parsed: HTTPParseResult, on connection: NWConnection, client: Client? = nil) {
         switch parsed {
         case .needMore:
             connection.cancel()
@@ -451,6 +682,7 @@ public final class DebugTraceServer {
             send(errorResponse(DebugError(.invalidArgument, message), status: status), on: connection)
         case .complete(var request):
             request.fromLoopback = Self.isLoopback(connection)
+            request.client = client
             Task { @MainActor in
                 let (response, after) = await self.respond(to: request)
                 self.send(response, on: connection, then: after)
@@ -586,6 +818,8 @@ public final class DebugTraceServer {
     }
 
     private func authenticate(_ request: HTTPRequest) -> DebugError? {
+        // The transport already established who this is, with its own secret.
+        if request.client != nil { return nil }
         guard let token else { return nil }
         if let authorization = request.header("authorization"), authorization.lowercased().hasPrefix("debugtrace-hmac ") {
             var fields: [String: String] = [:]
@@ -667,6 +901,16 @@ public final class DebugTraceServer {
         environment == "allow" && binding == .loopback && macOS
     }
 
+    /// What is on screen is personal, so release privacy never serves it. `start()` leaves the
+    /// built-in endpoints unregistered in that mode, but the mode can change while the server
+    /// runs (`DebugTrace.setPrivacy`) and an app's own screen endpoints are registered whatever
+    /// the mode, so the refusal is made per call too.
+    nonisolated static func screenCaptureRefusal(privacy: DebugPrivacyMode) -> DebugError? {
+        guard privacy == .release else { return nil }
+        return DebugError(.forbidden, "screen capture is off in release privacy mode",
+                          hint: "what is on screen is personal; if the app offers showing private values to connected computers, the person at the device can turn that on")
+    }
+
     private nonisolated static var isMacOS: Bool {
         #if os(macOS)
         true
@@ -689,6 +933,7 @@ public final class DebugTraceServer {
             return await approve(request, purpose: .codePatching, detail: Self.patchDetail(arguments))
         }
         if declared == .screenCapture || Self.screenCaptureEndpoints.contains(name) {
+            if let refusal = Self.screenCaptureRefusal(privacy: DebugTrace.privacy) { return refusal }
             if screenCaptureOptedOut { return nil }
             let detail: String
             switch name {
@@ -764,13 +1009,17 @@ public final class DebugTraceServer {
                                       fromLoopback: request.fromLoopback, simulator: Self.isSimulator) {
             return nil
         }
-        let client = DebugApprovals.clientName(header: request.header("x-debugtrace-client"),
-                                               userAgent: request.header("user-agent"))
+        // A transport's client goes by the name its enrollment gave it, never by
+        // what this request calls itself, and its answers are kept under its credential.
+        let client = request.client?.name
+            ?? DebugApprovals.clientName(header: request.header("x-debugtrace-client"),
+                                         userAgent: request.header("user-agent"))
         let appName = (Bundle.main.infoDictionary?["CFBundleDisplayName"] as? String)
             ?? (Bundle.main.infoDictionary?["CFBundleName"] as? String) ?? "this app"
         let what = switch purpose { case .access: "debug access"; case .codePatching: "code changes"; case .screenCapture: "screen capture" }
-        switch await approvals.allowed(client, appName: appName, purpose: purpose, detail: detail,
-                                           timeout: configuration.approvalTimeout) {
+        switch await approvals.allowed(client, credential: request.client?.id, enrolled: request.client?.approved == true,
+                                       appName: appName, purpose: purpose, detail: detail,
+                                       timeout: configuration.approvalTimeout) {
         case .allowed:
             return nil
         case .declined:
@@ -800,7 +1049,7 @@ public final class DebugTraceServer {
         // Without this build's token, only how to authenticate: the app's
         // name, version and endpoint list would identify it to anyone who
         // finds the port.
-        if token != nil, authenticate(request) != nil {
+        if token != nil, request.client == nil, authenticate(request) != nil {
             return .json(200, HelpDocument.anonymous().serialized(pretty: request.query["pretty"] != "0"))
         }
         let only = request.query["endpoint"]
