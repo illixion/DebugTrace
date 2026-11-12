@@ -316,3 +316,15 @@ enum DebugApprovalPrompt {
     }
     #endif
 }
+
+extension DebugTraceServer {
+    /// Forgets every "Always for This Build" answer, of this build and earlier ones. For an
+    /// app whose plain-HTTP token changed (a new password): those answers were given to
+    /// holders of the old one. A running server keeps this launch's answers until it is
+    /// started again, so stop and start it around the change.
+    public static func forgetRememberedClients(defaults: UserDefaults = .standard) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix("DebugTrace.allowedClients.") {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}

@@ -193,6 +193,22 @@ import Testing
         #expect(DebugTraceServer.shared == nil)
     }
 
+    @Test func forgettingRememberedClientsAsksAgain() async {
+        let defaults = UserDefaults(suiteName: "DebugTraceTransportTests-\(UUID().uuidString)")!
+        let asked = Asked()
+        let mode = DebugApproval.custom { request in asked.clients.append(request.client); return .allowForBuild }
+        #expect(await DebugApprovals(mode: mode, defaults: defaults, build: "abc1234")
+            .allowed("Agent", appName: "App", timeout: .seconds(1)) == .allowed)
+        #expect(await DebugApprovals(mode: mode, defaults: defaults, build: "abc1234")
+            .allowed("Agent", appName: "App", timeout: .seconds(1)) == .allowed)
+        #expect(asked.clients.count == 1)
+        // A new password: what was allowed for the old one is asked again.
+        DebugTraceServer.forgetRememberedClients(defaults: defaults)
+        #expect(await DebugApprovals(mode: mode, defaults: defaults, build: "abc1234")
+            .allowed("Agent", appName: "App", timeout: .seconds(1)) == .allowed)
+        #expect(asked.clients.count == 2)
+    }
+
     @Test func screenCaptureIsRefusedInReleasePrivacy() {
         #expect(DebugTraceServer.screenCaptureRefusal(privacy: .development) == nil)
         #expect(DebugTraceServer.screenCaptureRefusal(privacy: .release)?.code == .forbidden)
