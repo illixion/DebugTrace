@@ -32,7 +32,50 @@ apart: `stage(note:options:)` gathers the files, redacted, and writes nothing. `
 the manifest over what is left, signs it if the build has a credential, and zips it. Between
 the two, the person can read every file (`DebugTraceStagedFile`: path, bytes, category, a one-line
 `summary`, `text`) and take some out (`stage.remove(path)`, `remove(category:)`). The manifest
-lists only what was sealed, so the store's verifier needs no change.
+lists only what was sealed, so the store's verifier needs no change. `stage.setNote(_:)`
+replaces the note without gathering anything again, so a note typed after the capture changes
+none of the files the person has already read.
+
+**The preview is `DebugTraceStageBrowser`** (DebugTraceUI), a run of rows for a `Form` or `List`
+section inside a `NavigationStack`, over a `Binding<DebugTraceStage>`. Both sheets use it, so
+every DebugTrace app has it:
+
+- **One folder per screen** (`stage.entries(in:)`: files in the order gathered, then folders by
+  name; `crashes/`, `attachments/`). Each row shows the size and the file's `summary`.
+- **Text opens whole**, in a list that draws a screenful of lines at a time
+  (`DebugTraceFileText`: numbered lines, a line over 2,000 characters split across rows), with
+  search that narrows to the matching lines and highlights the matches. Logs and breadcrumbs
+  open at their end (`opensAtEnd`). JSON written on one line is shown indented, and the screen
+  says so: the bytes sent are the ones written.
+- **A crash report opens as a summary** (`DebugCrashSummary`): the kind, the signal and
+  exception, the build and system it happened in, the period it covers and the top frames of
+  the blamed thread as binary and offset, with the raw JSON one tap away. It reads both
+  MetricKit layouts and both ways a stack is stored (flat `frames`, nested `subFrames`).
+- **Anything else opens in Quick Look** on iOS, visionOS and macOS, from a copy written to a
+  temporary folder that is removed when the sheet closes. tvOS has no Quick Look: the row
+  opens a screen that says what the file is.
+- **Remove** on any file or folder: swipe (iOS, visionOS, macOS), the context menu
+  (everywhere; on tvOS, hold the row down), or the button on the file's own screen.
+- **tvOS** scrolls by moving focus, so every line of a file and every row of a summary can
+  take it, and search is a field at the top of the file rather than `.searchable`, which
+  reserves a third of the screen there.
+
+**The sheets gather every category once**, when they open, also the ones that start unticked,
+and show only what is ticked and not removed. So ticking a category shows its files at once,
+"Put Back Removed Files" restores what was taken out, and nothing already read changes. What
+is unticked or removed is not in the stage that gets sealed; gathering reads files that are on
+the device anyway. Sealing happens when the person sends, never before:
+
+- `DebugTraceView` (`DebugTraceButton`): the arrow seals and uploads. With no upload destination
+  the arrow seals, then becomes a share button for the sealed zip; "Share Instead…" does the
+  same beside an upload. Changing the note or the files unseals it. On tvOS with no destination,
+  "Seal for the Debug Server" makes it fetchable at `/_traces/<id>.zip`.
+- `DebugTraceReportView` (`DebugTraceReportButton`), for an app anyone can install: always
+  `.report` (below), Continue seals and by default encrypts to
+  `DebugTraceReportConfiguration.recipient`, then the sheet offers the file to the share sheet
+  and a button to the app's issue form (`issueURL`). It sends nothing itself. With no
+  recipient only the plain zip is offered. tvOS has no share sheet: Continue seals the plain
+  zip for a computer with debug access to fetch.
 
 - `DebugTraceCaptureOptions.categories`: `logs` (`logs.txt`, `system-log.txt`), `breadcrumbs`,
   `appState` (`snapshot.json`, binary results, attachments), `crashReports` (`crashes/`).

@@ -22,7 +22,7 @@ below) and link these products to the **app target**:
 | `DebugTrace` | `DebugLogger`, `DebugSurface`, traces, breadcrumbs (re-exports `DebugLog`) | always |
 | `DebugLog` | `DebugLogger` alone, no dependencies | a package that only logs; apps link `DebugTrace` instead |
 | `DebugTraceServer` | the HTTP + MCP server | you want agents or `curl` to reach the app |
-| `DebugTraceUI` | `DebugTraceButton`, the approval window, `@PatchRefresh` | the app has a UI (all of them do) |
+| `DebugTraceUI` | `DebugTraceButton`, `DebugTraceReportButton`, the approval window, `@PatchRefresh` | the app has a UI (all of them do) |
 | `DebugTraceInject` | nothing: do **not** link it | `--inject` embeds the runtime for you |
 
 How to add them:
@@ -156,11 +156,32 @@ have defaults are added to every trace.
 
 ```swift
 import DebugTraceUI
-Section("Developer") { DebugTraceButton() }     // opens captured; review, then send (↑) or share
+Section("Developer") { DebugTraceButton() }     // opens gathered; review, then send (↑) or share
 ```
 
-The person can read every file before sending. In a release build the sheet describes the
-trace in end-user terms and includes only `releaseSafe` endpoints.
+The person can read every file before sending, untick a category and take single files out;
+the trace is sealed over what is left when they send it
+([traces.md](traces.md), "Choosing what goes in, and previewing it"). In a release build the sheet
+describes the trace in end-user terms and includes only `releaseSafe` endpoints.
+
+**An app anyone can install** (no upload destination, strangers reporting to a public tracker)
+offers `DebugTraceReportButton` instead. It captures as a release build would whatever the
+build is, leaves crash reports out until ticked, and makes a file the person shares themselves:
+encrypted to the maintainer's key by default, so it can go on a public issue.
+
+```swift
+Section {
+    DebugTraceReportButton(configuration: DebugTraceReportConfiguration(
+        recipient: try? DebugTraceRecipient(publicKey: "<base64 from debugtrace-decrypt keygen>"),
+        issueURL: URL(string: "https://github.com/<owner>/<repo>/issues/new?template=bug_report.yml"),
+        destinationName: "<App>'s issue tracker on GitHub"))
+}
+```
+
+Nothing is sent by the sheet. The app fills in `issueURL` (version, platform, OS as query
+items for the issue form's field ids); the sheet opens it once the file is saved. Show
+`DebugTraceButton` only where `DebugTrace.canUpload`: a build with no destination has nothing
+for its arrow to do but share an unencrypted zip.
 
 ## 7. Live code patching (optional, development only)
 

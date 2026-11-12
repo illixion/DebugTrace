@@ -73,12 +73,23 @@ public struct DebugTraceStagedFile: Sendable, Identifiable, Equatable {
     public var id: String { path }
     public var bytes: Int { data.count }
 
+    /// The last path component, for a row inside its folder.
+    public var name: String { (path as NSString).lastPathComponent }
+
     /// Opened as text in the preview: logs, JSON, Markdown.
     public var isText: Bool {
         ["txt", "json", "jsonl", "md", "log", "ips"].contains((path as NSString).pathExtension.lowercased())
     }
 
     public var text: String? { isText ? String(decoding: data, as: UTF8.self) : nil }
+
+    /// Whether the preview opens at the file's end: logs and breadcrumbs
+    /// grow downwards, so what happened last is what the reader wants first.
+    public var opensAtEnd: Bool { category == .logs || category == .breadcrumbs }
+
+    /// A `crashes/<id>.json` report, which the preview shows as a summary
+    /// (`DebugCrashSummary`) before the raw JSON.
+    public var isCrashReport: Bool { category == .crashReports && path.hasSuffix(".json") }
 
     public init(path: String, data: Data, category: DebugTraceCategory?, summary: String) {
         self.path = path
@@ -94,7 +105,7 @@ public struct DebugTraceStagedFile: Sendable, Identifiable, Equatable {
 public struct DebugTraceStage: Sendable, Identifiable {
     public let id: String
     public let createdAt: Date
-    public let note: String?
+    public private(set) var note: String?
     /// The mode the files were captured in, after `DebugTraceCaptureOptions.privacy`.
     public let privacy: DebugPrivacyMode
     public let categories: Set<DebugTraceCategory>
@@ -127,6 +138,60 @@ public struct DebugTraceStage: Sendable, Identifiable {
         for file in files where file.category == category {
             remove(file.path)
         }
+    }
+
+    /// Replaces the reporter's note without gathering the other files again,
+    /// so a note typed after the capture changes nothing the person has
+    /// already read. Redacted like the note of a capture; nil or empty takes
+    /// `note.txt` out.
+    public mutating func setNote(_ note: String?) {
+        let text = note?.isEmpty == false ? note : nil
+        self.note = text
+        files.removeAll { $0.path == Self.notePath }
+        removed.removeAll { $0 == Self.notePath }
+        guard let text else { return }
+        let redacted = DebugTrace.configurationSnapshot.redactor.redact(text)
+        files.append(DebugTraceStagedFile(path: Self.notePath, data: Data(redacted.utf8), category: nil,
+                                          summary: "Your note"))
+    }
+
+    static let notePath = "note.txt"
+
+    /// One row of a folder in the preview: a file, or a folder with what it holds.
+    public enum Entry: Identifiable, Sendable, Equatable {
+        case file(DebugTraceStagedFile)
+        /// `path` ends in a slash (`crashes/`), ready for `entries(in:)`.
+        case folder(name: String, path: String, fileCount: Int, bytes: Int)
+
+        public var id: String {
+            switch self {
+            case .file(let file): file.path
+            case .folder(_, let path, _, _): path
+            }
+        }
+    }
+
+    /// What sits directly inside `folder`: `""` is the top level, `"crashes/"`
+    /// a folder. Files come first, in the order they were gathered, then
+    /// folders by name, so a preview shows one level per screen.
+    public func entries(in folder: String = "") -> [Entry] {
+        var rows: [Entry] = []
+        var folders: [String: (count: Int, bytes: Int)] = [:]
+        for file in files where file.path.hasPrefix(folder) {
+            let rest = file.path.dropFirst(folder.count)
+            if let slash = rest.firstIndex(of: "/") {
+                let name = String(rest[..<slash])
+                folders[name, default: (0, 0)].count += 1
+                folders[name, default: (0, 0)].bytes += file.bytes
+            } else {
+                rows.append(.file(file))
+            }
+        }
+        for name in folders.keys.sorted() {
+            let held = folders[name] ?? (0, 0)
+            rows.append(.folder(name: name, path: "\(folder)\(name)/", fileCount: held.count, bytes: held.bytes))
+        }
+        return rows
     }
 
     init(id: String, createdAt: Date, note: String?, privacy: DebugPrivacyMode,
