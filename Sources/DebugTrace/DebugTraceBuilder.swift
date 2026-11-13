@@ -118,9 +118,17 @@ enum DebugTraceBuilder {
         add("info.json", redactor.redact(try JSONValue(encoding: info)).serialized(pretty: true), nil,
             "App version, device model and OS, memory and thermal state")
 
+        // What a release-privacy trace leaves out of attachments/, named like withheld endpoints.
+        let withheldAttachments = privacy == .release
+            ? surface.registeredAttachments.filter { !$0.releaseSafe }.map(\.name) : []
         if categories.contains(.appState) {
             let snapshot = await surface.snapshot(privacy: privacy)
-            add("snapshot.json", redactor.redact(snapshot.json).serialized(pretty: true), .appState,
+            var snapshotJSON = snapshot.json
+            if !withheldAttachments.isEmpty, case .object(var object) = snapshotJSON {
+                object["attachmentsWithheldInRelease"] = .array(withheldAttachments.map(JSONValue.string))
+                snapshotJSON = .object(object)
+            }
+            add("snapshot.json", redactor.redact(snapshotJSON).serialized(pretty: true), .appState,
                 "The app's state when this was captured, one entry per debug query")
             for (path, data) in snapshot.files.sorted(by: { $0.key < $1.key }) {
                 add(path, data, .appState, "A debug query's binary result")
@@ -163,7 +171,7 @@ enum DebugTraceBuilder {
         }
 
         if categories.contains(.appState) {
-            for attachment in surface.registeredAttachments {
+            for attachment in surface.registeredAttachments where privacy != .release || attachment.releaseSafe {
                 do {
                     if let data = try await attachment.provider() {
                         add("attachments/\(attachment.name)", data, .appState, "A file the app attaches to traces")
@@ -277,10 +285,16 @@ enum DebugTraceBuilder {
         let keys: [URLResourceKey] = [.contentModificationDateKey]
         guard let contents = try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: keys) else { return }
-        // Zips and their encrypted copies are counted apart, so the copies
-        // don't halve how many traces are kept.
-        for kind in ["zip", DebugTraceEncryption.fileExtension] {
-            let archives = contents.filter { $0.pathExtension == kind }.sorted {
+        // Zips, their encrypted copies and the wrapped copies are counted apart,
+        // so the copies don't halve how many traces are kept.
+        let wrapped: (URL) -> Bool = { $0.lastPathComponent.hasSuffix(DebugTraceAttachment.fileSuffix) }
+        let kinds: [(URL) -> Bool] = [
+            { $0.pathExtension == "zip" && !wrapped($0) },
+            { $0.pathExtension == DebugTraceEncryption.fileExtension },
+            wrapped,
+        ]
+        for kind in kinds {
+            let archives = contents.filter(kind).sorted {
                 let a = (try? $0.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
                 let b = (try? $1.resourceValues(forKeys: Set(keys)).contentModificationDate) ?? .distantPast
                 return a > b
@@ -322,6 +336,7 @@ enum DebugTraceBuilder {
     secrets were replaced with `<redacted>`. `info.json` → `trace.privacy` says which mode
     captured this: in `release` mode (App Store and TestFlight builds), private values were
     never stored, and `snapshot.json` carries only endpoints the app declared free of personal
-    data (`withheldInRelease` names the rest).
+    data (`withheldInRelease` names the rest), and only attachments declared free of it
+    (`attachmentsWithheldInRelease` names the rest).
     """
 }

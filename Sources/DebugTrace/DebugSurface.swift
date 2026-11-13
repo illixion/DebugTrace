@@ -19,6 +19,9 @@ public final class DebugSurface {
     /// A file a trace includes as-is (LambdaVision's `crash.log`).
     public struct Attachment: Sendable {
         public let name: String
+        /// Whether a release-privacy trace (an App Store build's, or a problem report) may
+        /// carry it: only a file with no personal content. Off by default, as for endpoints.
+        public let releaseSafe: Bool
         public let provider: @MainActor @Sendable () async throws -> Data?
     }
 
@@ -130,8 +133,11 @@ public final class DebugSurface {
             module: module)
     }
 
-    public func registerAttachment(_ name: String, provider: @escaping @MainActor @Sendable () async throws -> Data?) {
-        attachments[name] = Attachment(name: name, provider: provider)
+    /// A file every trace carries under `attachments/`. A release-privacy trace leaves it out
+    /// unless `releaseSafe`, and names it in `snapshot.json`'s `attachmentsWithheldInRelease`.
+    public func registerAttachment(_ name: String, releaseSafe: Bool = false,
+                                   provider: @escaping @MainActor @Sendable () async throws -> Data?) {
+        attachments[name] = Attachment(name: name, releaseSafe: releaseSafe, provider: provider)
     }
 
     public func unregisterAttachment(_ name: String) {

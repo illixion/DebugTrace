@@ -117,3 +117,70 @@ import Testing
         #expect(opened == (try Data(contentsOf: archive.url)))
     }
 }
+
+@Suite struct AttachmentTests {
+    @Test func aWrappedReportOpensToTheSameBytes() throws {
+        let sealed = Data((0..<5_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let wrapped = try DebugTraceAttachment.wrap(sealed, entryName: "App-trace-1.trace")
+        #expect(wrapped.prefix(2) == Data("PK".utf8))
+        #expect(DebugTraceAttachment.unwrap(wrapped) == sealed)
+        // A compressible payload is deflated by the writer and still opens.
+        let plain = Data(repeating: 0x41, count: 10_000)
+        #expect(DebugTraceAttachment.unwrap(try DebugTraceAttachment.wrap(plain, entryName: "x.trace")) == plain)
+    }
+
+    @Test func onlyAZipOfOnePlainTraceEntryIsAReport() throws {
+        var two = ZipWriter()
+        try two.add(path: "a.trace", data: Data("one".utf8))
+        try two.add(path: "b.trace", data: Data("two".utf8))
+        #expect(DebugTraceAttachment.unwrap(two.finish()) == nil)
+        var trace = ZipWriter()
+        try trace.add(path: "manifest.json", data: Data("{}".utf8))
+        #expect(DebugTraceAttachment.unwrap(trace.finish()) == nil)
+        for name in ["dir/a.trace", "a.trace.txt", ".trace", "../a.trace"] {
+            var zip = ZipWriter()
+            try zip.add(path: name, data: Data("x".utf8))
+            #expect(DebugTraceAttachment.unwrap(zip.finish()) == nil, "\(name)")
+        }
+        #expect(throws: DebugError.self) { try DebugTraceAttachment.wrap(Data(), entryName: "dir/a.trace") }
+        #expect(DebugTraceAttachment.unwrap(Data("DTRCHPKE not a zip".utf8)) == nil)
+        // Larger than a reader allows.
+        let big = try DebugTraceAttachment.wrap(Data(count: 2_000), entryName: "a.trace")
+        #expect(DebugTraceAttachment.unwrap(big, maxBytes: 1_000) == nil)
+        // A changed byte fails the CRC.
+        var changed = try DebugTraceAttachment.wrap(Data((0..<200).map { UInt8($0) }), entryName: "a.trace")
+        changed[60] ^= 0xff
+        #expect(DebugTraceAttachment.unwrap(changed) == nil)
+    }
+
+    @Test @MainActor func anArchiveEncryptsToAnAttachmentThatDecrypts() async throws {
+        let key = Curve25519.KeyAgreement.PrivateKey()
+        let archive = try await DebugTrace.capture(note: "attach", surface: DebugSurface(includeBuiltins: false),
+                                                   options: .report)
+        let url = try DebugTrace.encryptedAttachment(archive, to: DebugTraceRecipient(publicKey: key.publicKey))
+        #expect(url.lastPathComponent.hasSuffix(".trace.zip"))
+        let inner = try #require(DebugTraceAttachment.unwrap(try Data(contentsOf: url)))
+        #expect(try DebugTraceEncryption.decrypt(inner, with: key) == (try Data(contentsOf: archive.url)))
+    }
+}
+
+@MainActor
+@Suite struct ReleaseAttachmentTests {
+    @Test func aReleaseTraceCarriesOnlyReleaseSafeAttachmentsAndNamesTheRest() async throws {
+        let surface = DebugSurface(includeBuiltins: false)
+        surface.registerAttachment("people") { Data("Ada Lovelace".utf8) }
+        surface.registerAttachment("counts", releaseSafe: true) { Data("3".utf8) }
+        let report = try await DebugTrace.stage(surface: surface, options: .report)
+        #expect(report.file("attachments/counts") != nil)
+        #expect(report.file("attachments/people") == nil)
+        let snapshot = try JSONValue.parse(try #require(report.file("snapshot.json")).data)
+        #expect(snapshot["attachmentsWithheldInRelease"] == ["people"])
+        // A development trace carries both, and withholds nothing.
+        let development = try await DebugTrace.stage(surface: surface, options: .init(privacy: .development))
+        if DebugTrace.privacy == .development {
+            #expect(development.file("attachments/people") != nil)
+            let json = try JSONValue.parse(try #require(development.file("snapshot.json")).data)
+            #expect(json["attachmentsWithheldInRelease"] == nil)
+        }
+    }
+}

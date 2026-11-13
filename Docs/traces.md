@@ -95,14 +95,31 @@ ChaCha20-Poly1305, `info` `debugtrace/hpke/1`) over the whole zip. The header (m
 in `DebugTraceEncryption`. The zip inside is an ordinary trace, so once opened it is read like
 any other.
 
+- **The attachable form is a zip.** GitHub takes only some file types on an issue, `.zip` among
+  them and `.trace` not. So `DebugTrace.encryptedAttachment(archive, to:)` writes
+  `<name>.trace.zip`: a standard zip holding exactly one entry, `<name>.trace`, its bytes the
+  encrypted file unchanged (`DebugTraceAttachment`). It is what `DebugTraceReportView` shares.
+  **Reader rule:** a zip whose only entry has a plain name (no directory part) ending `.trace`
+  is a wrapped report; unwrap it and treat it as the `.trace`. A trace zip, with its
+  `manifest.json` and other files, is never mistaken for one. A bare `.trace` still opens
+  everywhere.
 - The maintainer's side is `Tools/debugtrace-decrypt/debugtrace-decrypt` (a small Swift package
   over DebugTrace; it builds itself on first run). `keygen` makes a key pair and prints the
-  public key the app embeds. `<file.trace>` writes the zip beside it. `keys` lists the stored
-  keys, `encrypt <zip> <public key>` does what the app does, for testing. Private keys are
+  public key the app embeds. `<file.trace.zip>` or `<file.trace>` writes the opened trace
+  beside it as `<name>.zip`. `keys` lists the stored keys, `encrypt [--wrap] <zip> <public key>`
+  does what the app does, for testing. Private keys are
   `~/.local/state/debugtrace/report-keys/<keyId>.key`, mode 600 (`DEBUGTRACE_REPORT_KEYS`
   overrides). Each file names its key id, so old keys keep working beside new ones.
+- **Or the Apparition Store:** drop the file on its Crashes & traces page, or run
+  `apparition crash-reports add <file>`. It is opened with the same keys and unpacked into
+  `data/traces/<traceId>/files/` like any other trace, tagged as a report, so `crash-reports`
+  and symbolication work on it. The rules are in Apparition's `docs/STORE.md`, "Problem reports
+  from public copies".
 - A public build has no credential, so its traces are unsigned: the encryption says who can
   read it, not who made it.
+- **Attachments** registered with `DebugSurface.registerAttachment` go into a release-privacy
+  trace (a report, or an App Store build's) only when registered `releaseSafe: true`; the others
+  are named in `snapshot.json`'s `attachmentsWithheldInRelease`.
 
 **OS diagnostics (MetricKit)** (`DebugCrashReports`): `DebugTrace.configure` subscribes to MetricKit
 (`MetricManager` on 27+, `MXMetricManager` before; not on tvOS), which hands the app the crash,

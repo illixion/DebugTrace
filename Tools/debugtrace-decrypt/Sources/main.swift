@@ -3,19 +3,23 @@ import DebugTrace
 import Foundation
 
 let usage = """
-usage: debugtrace-decrypt <file.trace>... [-o <out.zip>]
+usage: debugtrace-decrypt <file.trace.zip | file.trace>... [-o <out.zip>]
        debugtrace-decrypt keygen
        debugtrace-decrypt keys
-       debugtrace-decrypt encrypt <file.zip> <public key>
+       debugtrace-decrypt encrypt [--wrap] <file.zip> <public key>
 
-Opens encrypted debug traces (the .trace files a public app's Report a Problem
-makes) with the matching private key, writing the zip beside each file.
+Opens encrypted debug traces (what a public app's Report a Problem makes) with
+the matching private key, writing the opened trace beside each file as
+<name>.zip. A report attached to an issue is <name>.trace.zip, a zip holding
+the encrypted <name>.trace, because GitHub takes no .trace file; either form
+opens.
 
   keygen   make a new key pair: the private key is stored under the key
            directory, the public key is printed for the app to embed
            (DebugTraceRecipient(publicKey:))
   keys     list the stored keys and their public halves
-  encrypt  seal a zip to a public key, as the app does (for testing)
+  encrypt  seal a zip to a public key, as the app does (for testing);
+           --wrap writes <name>.trace.zip, the attachable form
 
 Keys live in $DEBUGTRACE_REPORT_KEYS, else ~/.local/state/debugtrace/report-keys,
 one <key id>.key file each (base64 of the raw X25519 private key, mode 600).
@@ -77,6 +81,19 @@ func listKeys() throws {
     }
 }
 
+/// `X.trace.zip` and `X.trace` both open to `X.zip`, which is never the input's own name.
+func openedName(_ input: URL) -> URL {
+    var base = input.lastPathComponent
+    for suffix in [DebugTraceAttachment.fileSuffix, ".\(DebugTraceEncryption.fileExtension)", ".zip"] where base.hasSuffix(suffix) {
+        base = String(base.dropLast(suffix.count))
+        break
+    }
+    let name = base.isEmpty ? "trace" : base
+    let candidate = input.deletingLastPathComponent().appendingPathComponent("\(name).zip")
+    return candidate.standardizedFileURL == input.standardizedFileURL
+        ? input.deletingLastPathComponent().appendingPathComponent("\(name)-opened.zip") : candidate
+}
+
 func decrypt(_ paths: [String], output: String?) throws {
     if output != nil && paths.count != 1 {
         throw Failure(description: "-o takes one input file")
@@ -84,14 +101,15 @@ func decrypt(_ paths: [String], output: String?) throws {
     let keys = try storedKeys()
     for path in paths {
         let input = URL(fileURLWithPath: path)
-        let data = try Data(contentsOf: input)
+        let raw = try Data(contentsOf: input)
+        // An attached report is wrapped in a zip; a bare .trace is the file itself.
+        let data = DebugTraceAttachment.unwrap(raw) ?? raw
         let envelope = try DebugTraceEncryption.envelope(data)
         guard let key = keys.first(where: { $0.id == envelope.keyId })?.key else {
             throw Failure(description: "\(path): encrypted to key \(envelope.keyId), which is not in \(keyDirectory.path)")
         }
         let zip = try DebugTraceEncryption.decrypt(data, with: key)
-        let out = output.map { URL(fileURLWithPath: $0) }
-            ?? input.deletingPathExtension().appendingPathExtension("zip")
+        let out = output.map { URL(fileURLWithPath: $0) } ?? openedName(input)
         if FileManager.default.fileExists(atPath: out.path) {
             throw Failure(description: "\(out.path) exists; pass -o to choose another name")
         }
@@ -116,13 +134,18 @@ do {
     case "keys":
         try listKeys()
     case "encrypt":
-        guard arguments.count == 3 else { throw Failure(description: "encrypt takes <file.zip> <public key>") }
+        let wrap = arguments.contains("--wrap")
+        arguments.removeAll { $0 == "--wrap" }
+        guard arguments.count == 3 else { throw Failure(description: "encrypt takes [--wrap] <file.zip> <public key>") }
         let input = URL(fileURLWithPath: arguments[1])
         let sealed = try DebugTraceEncryption.encrypt(try Data(contentsOf: input),
                                                       to: try DebugTraceRecipient(publicKey: arguments[2]))
+        let base = input.deletingPathExtension().lastPathComponent
+        let suffix = wrap ? DebugTraceAttachment.fileSuffix : ".\(DebugTraceEncryption.fileExtension)"
         let out = output.map { URL(fileURLWithPath: $0) }
-            ?? input.deletingPathExtension().appendingPathExtension(DebugTraceEncryption.fileExtension)
-        try sealed.write(to: out, options: .withoutOverwriting)
+            ?? input.deletingLastPathComponent().appendingPathComponent(base + suffix)
+        let bytes = wrap ? try DebugTraceAttachment.wrap(sealed, entryName: "\(base).\(DebugTraceEncryption.fileExtension)") : sealed
+        try bytes.write(to: out, options: .withoutOverwriting)
         print(out.path)
     default:
         try decrypt(arguments, output: output)

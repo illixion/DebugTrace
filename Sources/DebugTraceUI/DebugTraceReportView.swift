@@ -167,7 +167,7 @@ public struct DebugTraceReportView: View {
         } footer: {
             switch format {
             case .encrypted:
-                Text("Encrypted, only the developer can open the file, so it can be attached to a public issue. The files above are what is inside it.")
+                Text("Encrypted, only the developer can open it, so it can be attached to a public issue. It is a zip, which the issue form accepts, holding the encrypted report; the files above are what is inside that.")
             case .plain:
                 Text("Anyone who gets a plain zip can read everything in it. Choose it to look through the report on a computer first, or to send it privately.")
             }
@@ -205,7 +205,7 @@ public struct DebugTraceReportView: View {
             Text("1. Save the file")
         } footer: {
             if prepared.encrypted {
-                Text("Save it to Files, or send it to yourself. It is encrypted: only the developer can open it, so it can go on a public issue.")
+                Text("Save it to Files, or send it to yourself, then attach the zip to the issue as it is. The report inside is encrypted: only the developer can open it, so it can go on a public issue.")
             } else {
                 Text("Save it to Files, or send it to yourself. It is not encrypted: anyone who gets it can read everything in it.")
             }
@@ -248,7 +248,8 @@ public struct DebugTraceReportView: View {
             let archive = try draft.seal()
             #if !os(tvOS)
             if format == .encrypted, let recipient = configuration.recipient {
-                let url = try DebugTrace.encrypt(archive, to: recipient)
+                // Wrapped in a zip: GitHub won't take a .trace file on an issue.
+                let url = try DebugTrace.encryptedAttachment(archive, to: recipient)
                 let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? archive.bytes
                 prepared = Prepared(traceID: archive.id, url: url, bytes: bytes, encrypted: true)
                 return
