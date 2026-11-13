@@ -15,7 +15,9 @@ import SwiftUI
 //     ContentView().debugApprovalPrompts()        // on any window that appears
 //
 // Without them, or on iOS and tvOS (no `Window` scene there; an app on those
-// always has a UIKit window), the server falls back to the system alert.
+// always has a UIKit window), the server falls back to the system alert. So
+// does visionOS before 26, where the window can't exist: an app deploying
+// there declares it inside `if #available(visionOS 26.0, *)`.
 
 #if os(visionOS) || os(macOS)
 
@@ -240,6 +242,9 @@ private struct CaptureWindowActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content.onAppear {
+            // `DebugApprovalWindow` needs visionOS 26 (macOS 15), so an app on an older
+            // OS can't declare it: leave the server's system alert to ask instead.
+            guard #available(visionOS 26.0, macOS 15.0, *) else { return }
             DebugApprovalCenter.shared.attach(open: openWindow, dismiss: dismissWindow)
         }
     }
