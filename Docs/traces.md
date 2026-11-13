@@ -109,7 +109,10 @@ any other.
   beside it as `<name>.zip`. `keys` lists the stored keys, `encrypt [--wrap] <zip> <public key>`
   does what the app does, for testing. Private keys are
   `~/.local/state/debugtrace/report-keys/<keyId>.key`, mode 600 (`DEBUGTRACE_REPORT_KEYS`
-  overrides). Each file names its key id, so old keys keep working beside new ones.
+  overrides), or a key kept in 1Password: `<keyId>.op` there holds only
+  `ref: op://<vault>/<item>/password` (and optionally `account: <account>`), and the key is read
+  with `op read` when a file needs it, kept in memory only. Each file names its key id, so old
+  keys keep working beside new ones.
 - **Or the Apparition Store:** drop the file on its Crashes & traces page, or run
   `apparition crash-reports add <file>`. It is opened with the same keys and unpacked into
   `data/traces/<traceId>/files/` like any other trace, tagged as a report, so `crash-reports`

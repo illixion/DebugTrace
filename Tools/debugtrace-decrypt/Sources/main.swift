@@ -22,8 +22,11 @@ opens.
            --wrap writes <name>.trace.zip, the attachable form
 
 Keys live in $DEBUGTRACE_REPORT_KEYS, else ~/.local/state/debugtrace/report-keys,
-one <key id>.key file each (base64 of the raw X25519 private key, mode 600).
-A file names the key it needs, so any number of keys can be kept.
+one <key id>.key file each (base64 of the raw X25519 private key, mode 600), or
+one <key id>.op file each for a key kept in 1Password: no secret, only the lines
+`ref: op://<vault>/<item>/password` and optionally `account: <account>`. That
+key is read with `op read` (Touch ID) when a file needs it, and kept in memory
+only. A file names the key it needs, so any number of keys can be kept.
 """
 
 struct Failure: Error, CustomStringConvertible {
@@ -53,6 +56,74 @@ func storedKeys() throws -> [(id: String, key: Curve25519.KeyAgreement.PrivateKe
     }
 }
 
+/// A key kept in 1Password: `<key id>.op` holds no secret, only where it is, as `key: value`
+/// lines: `ref: op://Vault/Item/password`, and optionally `account: my.1password.eu`.
+struct OnePasswordKey {
+    let id: String
+    let reference: String
+    let account: String?
+
+    static func all() -> [OnePasswordKey] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: keyDirectory.path)) ?? []
+        return names.filter { $0.hasSuffix(".op") }.sorted().compactMap { name in
+            guard let text = try? String(contentsOf: keyDirectory.appendingPathComponent(name), encoding: .utf8) else { return nil }
+            var fields: [String: String] = [:]
+            for line in text.split(whereSeparator: \.isNewline) {
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                fields[line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] =
+                    line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            }
+            guard let reference = fields["ref"], reference.hasPrefix("op://") else { return nil }
+            return OnePasswordKey(id: String(name.dropLast(3)), reference: reference,
+                                  account: fields["account"].flatMap { $0.isEmpty ? nil : $0 })
+        }
+    }
+
+    /// Runs `op read` (Touch ID) and parses what it prints, which never touches the disk.
+    func read() throws -> Curve25519.KeyAgreement.PrivateKey {
+        guard let op = ["/opt/homebrew/bin/op", "/usr/local/bin/op"].first(where: FileManager.default.isExecutableFile(atPath:))
+            ?? which("op") else {
+            throw Failure(description: "key \(id) is in 1Password, but the 1Password CLI (op) is not installed")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: op)
+        process.arguments = ["read", "--no-newline"] + (account.map { ["--account", $0] } ?? []) + [reference]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.standardError
+        try process.run()
+        var data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        defer { data.resetBytes(in: 0..<data.count) }
+        guard process.terminationStatus == 0 else {
+            throw Failure(description: "1Password did not give key \(id) (\(reference)): op exited \(process.terminationStatus)")
+        }
+        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let raw = Data(base64Encoded: text),
+              let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw) else {
+            throw Failure(description: "\(reference) is not a base64 X25519 private key")
+        }
+        guard DebugTraceEncryption.keyId(for: key.publicKey) == id else {
+            throw Failure(description: "\(reference) holds key \(DebugTraceEncryption.keyId(for: key.publicKey)), not \(id)")
+        }
+        return key
+    }
+
+    private func which(_ name: String) -> String? {
+        for directory in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
+            let path = "\(directory)/\(name)"
+            if FileManager.default.isExecutableFile(atPath: path) { return path }
+        }
+        return nil
+    }
+}
+
+/// The private key with this id: a key file, else 1Password, read only when needed.
+func key(named id: String) throws -> Curve25519.KeyAgreement.PrivateKey? {
+    if let stored = try storedKeys().first(where: { $0.id == id }) { return stored.key }
+    return try OnePasswordKey.all().first { $0.id == id }?.read()
+}
+
 func keygen() throws {
     let key = Curve25519.KeyAgreement.PrivateKey()
     let id = DebugTraceEncryption.keyId(for: key.publicKey)
@@ -73,11 +144,15 @@ func keygen() throws {
 
 func listKeys() throws {
     let keys = try storedKeys()
-    if keys.isEmpty {
+    if keys.isEmpty && OnePasswordKey.all().isEmpty {
         print("no keys in \(keyDirectory.path); make one with `debugtrace-decrypt keygen`")
     }
     for (id, key) in keys {
         print("\(id)  \(key.publicKey.rawRepresentation.base64EncodedString())")
+    }
+    // Not read: listing shouldn't ask for Touch ID.
+    for entry in OnePasswordKey.all() {
+        print("\(entry.id)  in 1Password, \(entry.reference)")
     }
 }
 
@@ -98,14 +173,15 @@ func decrypt(_ paths: [String], output: String?) throws {
     if output != nil && paths.count != 1 {
         throw Failure(description: "-o takes one input file")
     }
-    let keys = try storedKeys()
+    var opened: [String: Curve25519.KeyAgreement.PrivateKey] = [:]
     for path in paths {
         let input = URL(fileURLWithPath: path)
         let raw = try Data(contentsOf: input)
         // An attached report is wrapped in a zip; a bare .trace is the file itself.
         let data = DebugTraceAttachment.unwrap(raw) ?? raw
         let envelope = try DebugTraceEncryption.envelope(data)
-        guard let key = keys.first(where: { $0.id == envelope.keyId })?.key else {
+        if opened[envelope.keyId] == nil { opened[envelope.keyId] = try key(named: envelope.keyId) }
+        guard let key = opened[envelope.keyId] else {
             throw Failure(description: "\(path): encrypted to key \(envelope.keyId), which is not in \(keyDirectory.path)")
         }
         let zip = try DebugTraceEncryption.decrypt(data, with: key)
