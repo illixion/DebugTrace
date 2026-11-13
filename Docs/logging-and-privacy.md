@@ -87,10 +87,27 @@ logger declarations, not its call sites. Each line goes to two places:
 - **The unified log**, with hidden values already withheld, so Xcode and `log stream` still
   see every line. Private values never reach the OS log, in either mode.
 
-`OSLogStore` is only for what the app doesn't control: Apple frameworks and packages still
-on `os.Logger`. It's read on demand only (`_logs source=system`, `system-log.txt`), because
-every read makes `logd` scan its whole archive. Polling it once a second slowed visionOS
-apps to a crawl (fixed in RAVEConsole 2026-09-29, before the buffer existed).
+**The system log** is for what the app doesn't control: Apple frameworks and packages still
+on `os.Logger` (`_logs source=system`, `system-log.txt`). Reading it back through
+`OSLogStore` makes `logd` scan its whole archive every time: seconds per call, enough to
+time `_logs` out on a busy device, and polling it once a second slowed visionOS apps to a
+crawl (fixed in RAVEConsole 2026-09-29). So development builds capture it in process
+instead (`DebugSystemLog`, 2026-11-14): libsystem_trace's private `os_log_set_hook`
+hands each message to a C hook (`DebugTraceSystemLog`), which copies the format string
+and argument buffer into a bounded ring (50,000 lines / 8 MB) and does nothing else.
+Formatting and redaction happen only when a reader asks, and only for the lines it
+returns (every candidate when it filters on `contains`).
+
+- Info level and up, from `configure` (or the first read of `DebugTrace.configuration`)
+  on. Framework `.debug` lines stay off, as they were in the log store.
+- The private-data part of a message is never copied, so private arguments read
+  `<private>`; on the simulators, which keep them there, the formatter's range error is
+  rewritten to `<private>` too.
+- The hook's message layout is private. `dt_syslog_start` logs a probe message with a
+  known format and buffer through `_os_log_impl` and checks the hook sees those pointers
+  before keeping anything. On a mismatch capture stays off and `DebugLogReader.read`
+  falls back to `OSLogStore`; `_logs` says which in `system.capturing`.
+- Release builds, and apps that set `includesSystemLog: false`, never install it.
 
 **Privacy is the design constraint, not a filter bolted on.** Cloud LLMs read these logs
 over the server, and the same traces are meant for App Store user support.

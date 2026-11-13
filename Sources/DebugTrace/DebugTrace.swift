@@ -16,10 +16,11 @@ public struct DebugTraceConfiguration: Sendable {
     public var capturesDebug: Bool?
     /// Whether the unified log (every subsystem in the process: Apple
     /// frameworks, packages still on `os.Logger`) may leave the app, in a
-    /// trace or through `_logs source=system`. Nil: in development only. It
-    /// costs a multi-second `logd` scan per read, and framework lines can carry
-    /// user data the app never chose to log — so an app whose frameworks may
-    /// log people (a messenger's call SDK) sets this false.
+    /// trace or through `_logs source=system`. Nil: in development only.
+    /// When readable, `configure` starts capturing it in memory
+    /// (`DebugSystemLog`). Framework lines can carry user data the app never
+    /// chose to log, so an app whose frameworks may log people (a
+    /// messenger's call SDK) sets this false.
     public var includesSystemLog: Bool?
     /// How much unified-log history a trace includes (`system-log.txt`). The
     /// app's own log (`logs.txt`) is always the whole in-memory buffer.
@@ -77,8 +78,17 @@ public enum DebugTrace {
 
     public static var configuration: DebugTraceConfiguration {
         DebugLogMirror.install()
-        return configurationSnapshot
+        let configuration = configurationSnapshot
+        if !systemLogFollowed.withLock({ let done = $0; $0 = true; return done }) {
+            DebugSystemLog.follow(configuration)
+        }
+        return configuration
     }
+
+    /// Whether the system-log capture has been matched to a configuration yet:
+    /// the first read of `configuration` does it, so an app that never calls
+    /// `configure` still gets it, and `configure` does it again.
+    private static let systemLogFollowed = OSAllocatedUnfairLock(initialState: false)
 
     /// `configuration` without installing the log mirror, for the mirror itself.
     static var configurationSnapshot: DebugTraceConfiguration {
@@ -91,6 +101,8 @@ public enum DebugTrace {
         DebugLogBuffer.shared.mode = configuration.privacy
         DebugLogBuffer.shared.capturesDebug = configuration.capturesDebug ?? (configuration.privacy == .development)
         DebugLogMirror.install()
+        systemLogFollowed.withLock { $0 = true }
+        DebugSystemLog.follow(configuration)
         if configuration.collectsDiagnostics {
             DebugCrashReports.shared.start {
                 Task { @MainActor in await DebugTrace.uploadPendingDiagnostics() }

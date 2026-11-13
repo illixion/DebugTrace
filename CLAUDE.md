@@ -14,7 +14,7 @@ up in all three. That is the whole design.
 | Product | Sources | What |
 |---|---|---|
 | `DebugLog` | `Sources/DebugLog` | the logging facility: `DebugLogger`, `DebugLogMessage`, `DebugLogHub` + `DebugLogSink`, the system sink and the ring `DebugLogBuffer`. No dependencies, builds on Linux. Logging-only packages link just this. |
-| `DebugTrace` | `Sources/DebugTrace` | re-exports `DebugLog`; `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder (staged: `stage` then `seal`) and zip, HPKE `.trace` encryption, log reader, breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links only `DebugLog`. |
+| `DebugTrace` | `Sources/DebugTrace` | re-exports `DebugLog`; `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder (staged: `stage` then `seal`) and zip, HPKE `.trace` encryption, log reader, `DebugSystemLog` (the unified log captured in process through the C hook target `DebugTraceSystemLog`), breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links only `DebugLog` and `DebugTraceSystemLog`. |
 | `DebugTraceUI` | `Sources/DebugTraceUI` | `DebugTraceView`/`DebugTraceButton`, `DebugApprovalWindow`, `DebugPatchRefresh` (`@PatchRefresh` and friends) |
 | `DebugTraceServer` | `Sources/DebugTraceServer` | HTTP + MCP listener, approval, `_profile` (`DebugProfiler` over the C walker `DebugTraceSampler`), `_screenshot`/`_screen` (`DebugScreenCapture`), patch-runtime loader |
 | `DebugTraceInject` | `Sources/DebugTraceInject` | `_inject` / `_patches`: loads a signed patch dylib. Embedded by `build-and-sign --inject`, never linked by apps. |
@@ -65,7 +65,7 @@ Each is explained in the page named; this is the checklist.
 ## Build and test
 
 ```bash
-swift test                                   # macOS host; ~8 s (OSLogStore reads are slow on macOS)
+swift test                                   # macOS host; ~15 s (the few OSLogStore reads left are slow on macOS)
 # DebugLog on Linux (the manifest drops everything else there); copy the package under ~, Colima doesn't share /private/tmp:
 #   docker run --rm -v $HOME/dt:/src -w /src swift:6.2.4-noble swift test
 swift test --filter DebugTraceServerTests    # one suite

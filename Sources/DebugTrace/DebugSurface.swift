@@ -354,7 +354,7 @@ public final class DebugSurface {
 
         register(.query(
             "_logs",
-            "This app's log lines, newest last. source=app (default) is the app's own logging, every level including debug, for the whole run up to the buffer's cap: cheap, call it as often as needed. source=system is the OS unified log of this process (Apple frameworks, code not yet on the app's logger): development builds only, info level and up, only the last few minutes, and each call makes the OS log daemon scan its whole archive (about 2 s, and it slows the device), so don't poll it. Both are gone after a relaunch (see _features for what persists). Values the app logged as private show as <private>; secrets are redacted. Every reply counts its matches per category (`categories`): when one chatty category fills `limit`, pass it to excludeCategory rather than raising the limit. For the whole run in one file, capture a trace instead.",
+            "This app's log lines, newest last. source=app (default) is the app's own logging, every level including debug, for the whole run up to the buffer's cap: cheap, call it as often as needed. source=system is the OS unified log of this process (Apple frameworks, code not yet on the app's logger): development builds only, info level and up, captured in memory since DebugTrace.configure up to a cap (`system` in the reply says since when and what scrolled out), also cheap. If `system.capturing` is false the capture could not start on this OS and each call scans the OS log daemon's archive instead (seconds, slows the device), so don't poll it then. Both are gone after a relaunch (see _features for what persists). Values the app logged as private show as <private>; secrets are redacted. Every reply counts its matches per category (`categories`): when one chatty category fills `limit`, pass it to excludeCategory rather than raising the limit. For the whole run in one file, capture a trace instead.",
             parameters: [
                 .string("source", "app: the app's own log buffer; system: the OS unified log (development builds only)",
                         default: "app", choices: ["app", "system"]),
@@ -429,7 +429,8 @@ public final class DebugSurface {
                                   returned: result.entries.count, matched: result.matched,
                                   truncated: result.truncated, lastSequence: result.lastSequence,
                                   categories: result.categoryCounts,
-                                  buffer: system ? nil : DebugLogBuffer.shared.stats)
+                                  buffer: system ? nil : DebugLogBuffer.shared.stats,
+                                  system: system ? DebugSystemLog.stats : nil)
         })
 
         register(.query("_memory", "Memory the app is using, with the headroom left before the system kills it: footprint (what jetsam counts), peak, resident and compressed bytes, `availableBytes` (os_proc_available_memory; absent on macOS), malloc totals, GPU memory the Metal device has allocated, and the largest kinds of mapped memory by dirty size (malloc, iosurface, swift metadata, stacks). Call it twice around an action to see what grew; all sizes are bytes. Costs a few milliseconds.",
@@ -493,6 +494,9 @@ struct DebugLogsReply: Encodable {
     /// For source=app: fill and evictions, so a reader can tell "nothing
     /// happened" from "it scrolled out".
     let buffer: DebugLogBuffer.Stats?
+    /// For source=system: whether it came from the in-memory capture, since
+    /// when, and its fill and evictions.
+    let system: DebugSystemLog.Stats?
 }
 
 struct DebugFeaturesReply: Encodable {

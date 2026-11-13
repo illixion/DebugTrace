@@ -126,8 +126,15 @@ public enum DebugLogReader {
     }
 
     /// The unified log. An empty `subsystems` reads every subsystem in the
-    /// process.
+    /// process. From memory when `DebugSystemLog` is capturing (development
+    /// builds), else from `OSLogStore`.
     public static func read(_ query: DebugLogQuery, redactor: DebugRedactor) throws -> DebugLogResult {
+        if DebugSystemLog.isCapturing { return DebugSystemLog.read(query, redactor: redactor) }
+        return try readStore(query, redactor: redactor)
+    }
+
+    /// The unified log through `OSLogStore`: a full `logd` scan per call.
+    public static func readStore(_ query: DebugLogQuery, redactor: DebugRedactor) throws -> DebugLogResult {
         let store = try OSLogStore(scope: .currentProcessIdentifier)
         let position = store.position(date: query.since)
         var clauses: [String] = []

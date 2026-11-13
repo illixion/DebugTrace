@@ -260,8 +260,13 @@ enum DebugTraceBuilder {
         var header = [
             "# unified log of this process, every subsystem, last \(windowSeconds / 60) min",
             "# the app's own lines are in logs.txt too; this adds Apple frameworks and code not on DebugLogger",
-            "# the OS keeps no .debug entries and drops .info ones within minutes",
         ]
+        let capture = DebugSystemLog.stats
+        if capture.capturing {
+            header.append("# captured in memory since \(capture.since ?? "?"), info and up; \(capture.evicted) oldest dropped to stay under \(capture.capacity) entries / \(capture.byteCapacity / 1024) KB")
+        } else {
+            header.append("# read from the log store, which keeps no .debug entries and drops .info ones within minutes")
+        }
         switch result {
         case .success(let logs):
             header.append("# \(logs.entries.count) entries\(logs.truncated ? " (newest kept of \(logs.matched))" : "")")

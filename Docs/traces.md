@@ -198,7 +198,9 @@ Turn it off with `collectsDiagnostics: false`.
 
 **Limits, which no code here can lift:**
 
-- The buffer and `OSLogStore` both cover only the current run. `DebugBreadcrumbs` is the one
+- The buffer and the system-log capture both cover only the current run. `DebugBreadcrumbs` is the one
   thing that persists across launches, so a crash's lead-up lives there.
-- `OSLogStore` never returns `.debug` entries and loses `.info` ones within minutes. That's
-  why the app's own lines come from the buffer instead.
+- `system-log.txt` holds info level and up, from `configure` on, up to the capture's caps
+  (see `logging-and-privacy.md`). Where the capture can't start, it is read from
+  `OSLogStore`, which never returns `.debug` entries and loses `.info` ones within minutes.
+  The app's own lines, debug included, always come from the buffer.

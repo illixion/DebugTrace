@@ -31,7 +31,10 @@ let package = Package(
         // see Docs/logging-and-privacy.md.
         .target(name: "DebugLog"),
         // Re-exports DebugLog, and is one sink on it plus the readers.
-        .target(name: "DebugTrace", dependencies: ["DebugLog"]),
+        .target(name: "DebugTrace", dependencies: ["DebugLog", "DebugTraceSystemLog"]),
+        // The unified log captured in process: C, because its hook runs inside
+        // every os_log call in the app, on the logging thread.
+        .target(name: "DebugTraceSystemLog"),
         .target(name: "DebugTraceUI", dependencies: ["DebugTrace"]),
         .target(name: "DebugTraceServer", dependencies: ["DebugTrace", "DebugTraceSampler"]),
         // `_profile`'s stack walker: C, because the code that runs while another
