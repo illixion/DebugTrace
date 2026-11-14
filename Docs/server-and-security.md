@@ -112,7 +112,8 @@ text and locations are personal.
     The offer takes the declined prompt's turn, so it can't stack on the next one.
   - **The prompt's UI.** `.ask` uses a registered `DebugApprovalPresenter` first, else a system
     alert. DebugTraceUI's `DebugApprovalWindow` scene plus `.debugApprovalPrompts()` on the
-    app's windows registers one (visionOS 26 / macOS 15); use it in **every visionOS app** (all of the
+    app's windows registers one (visionOS 2 / macOS 15: a `Window` on visionOS 26, a `WindowGroup`
+    opened with one fixed value before it); use it in **every visionOS app** (all of the
     portfolio's do, as of 2026-10-07): it opens as a utility panel in front of the person, while a UIKit
     alert attaches to the frontmost window, where 3D content (Hypnos's 3D player) hides it, and an
     immersive-only app has no window for it at all. `.custom(_:silence:)` is for
@@ -141,6 +142,16 @@ text and locations are personal.
   in the launch environment (`SIMCTL_CHILD_DEBUGTRACE_SIMULATOR_APPROVE=ask xcrun simctl launch …`)
   brings the prompts back, to try the approval window itself. It never applies on a device or a Mac. An
   app needs no flag or `approval: .allowAll` of its own for this.
+- **A Debug build doesn't ask.** An app compiled in the Debug configuration (`build-and-sign --debug`,
+  or Xcode's Run) grants debug access, code changes and screen capture without a prompt, on any device,
+  so an agent can test it with nobody there to tap Allow. Each patch and capture is logged ("allowed a
+  screen capture without asking (Debug build)"), access once per launch. Only for a caller that proved
+  who it is: the build's token (so in practice a build from build-and-sign, which embeds its
+  credential), an enrolled transport credential, or the Mac's uid-checked local socket. A tokenless
+  Debug build (run from Xcode without build-and-sign) is open to anyone who finds its port, so it keeps
+  asking. It applies to the default `.ask` mode only; an app's `.custom` handler still decides.
+  `DEBUGTRACE_APPROVE=ask` in the launch environment brings the prompts back. Release builds, which is
+  build-and-sign's default dev build, always ask.
 - **Loopback is not exempt:** on iOS, other apps on the same device can reach 127.0.0.1.
 - **Browsers are refused.** Any non-GET request carrying `Origin` gets a 403, so a web page
   can't POST commands through the user's browser. No CORS headers are sent. The old server
@@ -195,8 +206,18 @@ no Bonjour record, no token on a wire.
   `defaults write <bundle id> DebugTraceBinding network` (`defaults delete` to undo). That adds the
   TCP listener beside the socket, with Bonjour and everything above. The override only widens
   `.local`; an app that chose `.loopback` or `.network` keeps it.
-- **Fallback.** If the socket can't be made (a sandboxed app can't write to `~/.local/state`, or a
-  long home path overflows a socket address), the server logs why and listens on loopback TCP.
+- **Sandboxed Mac apps.** The sandbox lets an app bind a socket only inside its container, and write
+  to `~/.local/state` only with a file exception. Give the app's **Debug** configuration an
+  entitlements file with
+  `com.apple.security.temporary-exception.files.home-relative-path.read-write` =
+  `[/.local/state/debugtrace/sockets/]` (for the record; set `CODE_SIGN_ENTITLEMENTS[sdk=macosx*]` in
+  the Debug configuration only, and Xcode merges it with the sandbox build settings). The server then
+  binds `<container>/Data/tmp/debugtrace-<pid>-<n>.sock` and makes `<pid>-<n>.sock` beside the record
+  a symlink to it, so clients connect to the usual name unchanged. No network entitlement
+  (`ENABLE_INCOMING_NETWORK_CONNECTIONS`) is needed; AnythingUSDZ is the example.
+- **Fallback.** If the socket can't be made (a sandboxed app without that exception, or a long home
+  path that overflows a socket address), the server logs why and listens on loopback TCP, which a
+  sandboxed app can only do with the incoming-connections entitlement.
 - `.local` on iOS, tvOS or visionOS is refused by `start()`.
 
 Network.framework can connect to a Unix endpoint but not listen on one (an `NWListener` with

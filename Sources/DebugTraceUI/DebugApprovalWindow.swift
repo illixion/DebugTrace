@@ -15,9 +15,10 @@ import SwiftUI
 //     ContentView().debugApprovalPrompts()        // on any window that appears
 //
 // Without them, or on iOS and tvOS (no `Window` scene there; an app on those
-// always has a UIKit window), the server falls back to the system alert. So
-// does visionOS before 26, where the window can't exist: an app deploying
-// there declares it inside `if #available(visionOS 26.0, *)`.
+// always has a UIKit window), the server falls back to the system alert.
+// visionOS 2 to 25 have no `Window` scene: there the prompt opens in a
+// value-based `WindowGroup` instead, whose one value keeps it to a single
+// window. macOS needs 15 (its launch and restoration behaviours).
 
 #if os(visionOS) || os(macOS)
 
@@ -27,6 +28,10 @@ import SwiftUI
 public final class DebugApprovalCenter: DebugApprovalPresenting {
     public static let shared = DebugApprovalCenter()
     public static let windowID = "debugtrace-approval"
+    /// The `WindowGroup` that stands in for the `Window` before visionOS 26, and
+    /// the one value it is ever opened with, so a second prompt reuses the window.
+    static let groupWindowID = "debugtrace-approval-group"
+    static let groupValue = "prompt"
 
     enum Prompt {
         case access(DebugApprovalRequest)
@@ -87,7 +92,7 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
             dismissing = false
         }
         if !windowVisible {
-            openWindow(id: Self.windowID)
+            open(openWindow)
             let deadline = ContinuousClock.now + .seconds(3)
             while !windowVisible, ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(50))
@@ -107,9 +112,34 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
             try? await Task.sleep(for: .milliseconds(300))
             guard let self, !Task.isCancelled, self.prompt == nil else { return }
             self.dismissing = true
-            self.dismissWindow?(id: Self.windowID)
+            if let dismiss = self.dismissWindow { self.close(dismiss) }
         }
         return answer
+    }
+
+    /// The `Window` where there is one, else the `WindowGroup` with its single value.
+    private func open(_ action: OpenWindowAction) {
+        #if os(visionOS)
+        if #available(visionOS 26.0, *) {
+            action(id: Self.windowID)
+        } else {
+            action(id: Self.groupWindowID, value: Self.groupValue)
+        }
+        #else
+        action(id: Self.windowID)
+        #endif
+    }
+
+    private func close(_ action: DismissWindowAction) {
+        #if os(visionOS)
+        if #available(visionOS 26.0, *) {
+            action(id: Self.windowID)
+        } else {
+            action(id: Self.groupWindowID, value: Self.groupValue)
+        }
+        #else
+        action(id: Self.windowID)
+        #endif
     }
 
     func respond(_ answer: Answer) {
@@ -132,13 +162,26 @@ public final class DebugApprovalCenter: DebugApprovalPresenting {
 }
 
 /// The scene the prompts appear in. Add it to the App's body once. A single
-/// `Window`, not a `WindowGroup`, so a prompt can never open a second copy;
-/// that scene type needs visionOS 26, above this package's floor.
-@available(visionOS 26.0, macOS 15.0, *)
+/// `Window`, not a `WindowGroup`, so a prompt can never open a second copy.
+/// Before visionOS 26, which has no `Window`, a `WindowGroup` opened with one
+/// value does the same job (declared on every visionOS, opened only below 26).
+@available(visionOS 2.0, macOS 15.0, *)
 public struct DebugApprovalWindow: Scene {
     public init() {}
 
     public var body: some Scene {
+        #if os(visionOS)
+        if #available(visionOS 26.0, *) {
+            Self.window
+        }
+        Self.group
+        #else
+        Self.window
+        #endif
+    }
+
+    @available(visionOS 26.0, macOS 15.0, *)
+    private static var window: some Scene {
         Window("Debug Access", id: DebugApprovalCenter.windowID) {
             DebugApprovalView()
         }
@@ -155,7 +198,35 @@ public struct DebugApprovalWindow: Scene {
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
     }
+
+    #if os(visionOS)
+    /// visionOS 2 to 25. Not the app's first scene, so it never opens at launch.
+    /// Turning restoration off needs visionOS 26, so a window the system brings
+    /// back with no prompt waiting closes itself instead.
+    private static var group: some Scene {
+        WindowGroup("Debug Access", id: DebugApprovalCenter.groupWindowID, for: String.self) { _ in
+            ClosesWhenRestoredEmpty { DebugApprovalView() }
+        }
+        .windowResizability(.contentSize)
+        .defaultWindowPlacement { _, _ in WindowPlacement(.utilityPanel) }
+    }
+    #endif
 }
+
+#if os(visionOS)
+/// The center sets its prompt before it opens the window, so a window that
+/// appears with none is a restored one from an earlier launch.
+private struct ClosesWhenRestoredEmpty<Content: View>: View {
+    @ViewBuilder var content: Content
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        content.onAppear {
+            if DebugApprovalCenter.shared.prompt == nil { dismiss() }
+        }
+    }
+}
+#endif
 
 struct DebugApprovalView: View {
     private var center = DebugApprovalCenter.shared
@@ -242,9 +313,9 @@ private struct CaptureWindowActions: ViewModifier {
 
     func body(content: Content) -> some View {
         content.onAppear {
-            // `DebugApprovalWindow` needs visionOS 26 (macOS 15), so an app on an older
+            // `DebugApprovalWindow` needs visionOS 2 (macOS 15), so an app on an older
             // OS can't declare it: leave the server's system alert to ask instead.
-            guard #available(visionOS 26.0, macOS 15.0, *) else { return }
+            guard #available(visionOS 2.0, macOS 15.0, *) else { return }
             DebugApprovalCenter.shared.attach(open: openWindow, dismiss: dismissWindow)
         }
     }

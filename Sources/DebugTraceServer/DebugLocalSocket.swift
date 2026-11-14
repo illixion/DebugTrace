@@ -16,6 +16,12 @@ import Foundation
 /// serves it. Clients list the directory to find apps, so listing sends no request to any of them
 /// (`debugtrace-mcp`, the Apparition Store). Both files go when the server stops; a crashed app's
 /// are swept by the next server to start, and clients skip any whose pid is gone.
+///
+/// A sandboxed app may bind a socket only inside its container, even where a file exception lets
+/// it write (`com.apple.security.temporary-exception.files.home-relative-path.read-write` for
+/// `/.local/state/debugtrace/sockets/`, which it needs for the record). So when the bind is
+/// refused there, the socket goes in the container's temporary directory and `<pid>-<n>.sock` is a
+/// symlink to it: clients still connect to the name beside the record, and the kernel follows the link.
 final class DebugLocalSocketListener: @unchecked Sendable {
     /// `~/.local/state/debugtrace/sockets`, from the account's real home (a sandboxed app's
     /// `NSHomeDirectory()` is its container). `DEBUGTRACE_SOCKET_DIR` overrides it, for tests.
@@ -31,14 +37,23 @@ final class DebugLocalSocketListener: @unchecked Sendable {
 
     private static let serial = OSAllocatedUnfairLock(initialState: 0)
 
+    /// The socket's name beside its record: the socket itself, or a symlink to it.
     let path: String
     let infoPath: String
+    /// Where the socket is bound: `path`, or inside a sandboxed app's container.
+    let boundPath: String
     private let fd: Int32
     private let source: DispatchSourceRead
 
     /// Binds `<directory>/<pid>-<n>.sock`, writes its `.json` beside it and starts accepting.
     /// `info` is what the `.json` holds (pid and socket path are added).
+    ///
+    /// `containerDirectory` is where the socket goes when binding at `path` is refused (EPERM, the
+    /// sandbox): the container's temporary directory for a sandboxed app, nil otherwise. Tests
+    /// pass `alwaysInContainer` to take that route unsandboxed.
     init(directory: String, info: [String: JSONValue], queue: DispatchQueue,
+         containerDirectory: String? = DebugLocalSocketListener.sandboxContainerDirectory(),
+         alwaysInContainer: Bool = false,
          accept: @escaping @Sendable (DebugLocalSocketConnection) -> Void) throws {
         let pid = getpid()
         let n = Self.serial.withLock { value in value += 1; return value }
@@ -51,27 +66,35 @@ final class DebugLocalSocketListener: @unchecked Sendable {
         }
         try Self.prepare(directory)
         Self.sweep(directory)
+        if let containerDirectory { Self.sweep(containerDirectory, prefix: "debugtrace-") }
 
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Self.failure("socket") }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         unlink(path) // a leftover at this exact name can only be an earlier server of this pid
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        let pathBytes = Array(path.utf8)
-        withUnsafeMutableBytes(of: &address.sun_path) { raw in
-            let bytes = pathBytes
-            raw.copyBytes(from: bytes)
-            raw[bytes.count] = 0
+        var boundPath = path
+        var refused = alwaysInContainer ? EPERM : Self.bind(fd, to: path)
+        if refused == EPERM, let containerDirectory {
+            let inside = (containerDirectory as NSString).appendingPathComponent("debugtrace-\(pid)-\(n).sock")
+            if inside.utf8.count <= Self.maxPathBytes {
+                unlink(inside)
+                refused = Self.bind(fd, to: inside)
+                if refused == 0 {
+                    boundPath = inside
+                    guard symlink(inside, path) == 0 else {
+                        let error = Self.failure("symlink"); close(fd); unlink(inside); throw error
+                    }
+                }
+            }
         }
-        let bound = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        guard refused == 0 else {
+            errno = refused
+            let error = Self.failure("bind"); close(fd); throw error
         }
-        guard bound == 0 else { let error = Self.failure("bind"); close(fd); throw error }
+        self.boundPath = boundPath
         // The directory is already 0700; the socket is the user's alone too.
-        chmod(path, 0o600)
-        guard listen(fd, 16) == 0 else { let error = Self.failure("listen"); close(fd); unlink(path); throw error }
+        chmod(boundPath, 0o600)
+        guard listen(fd, 16) == 0 else { let error = Self.failure("listen"); close(fd); Self.remove(path, boundPath); throw error }
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         self.fd = fd
 
@@ -82,7 +105,7 @@ final class DebugLocalSocketListener: @unchecked Sendable {
             try Self.writePrivately(JSONValue.object(record).serialized(pretty: true), to: infoPath)
         } catch {
             close(fd)
-            unlink(path)
+            Self.remove(path, boundPath)
             throw error
         }
 
@@ -109,8 +132,36 @@ final class DebugLocalSocketListener: @unchecked Sendable {
     /// Stops accepting and removes the socket and its record. Connections already open finish.
     func cancel() {
         source.cancel()
-        unlink(path)
+        Self.remove(path, boundPath)
         unlink(infoPath)
+    }
+
+    private static func remove(_ path: String, _ boundPath: String) {
+        unlink(path)
+        if boundPath != path { unlink(boundPath) }
+    }
+
+    /// Binds `fd` to `path`; 0, or the errno it failed with.
+    private static func bind(_ fd: Int32, to path: String) -> Int32 {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let pathBytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &address.sun_path) { raw in
+            raw.copyBytes(from: pathBytes)
+            raw[pathBytes.count] = 0
+        }
+        let result = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        return result == 0 ? 0 : errno
+    }
+
+    /// A sandboxed app's temporary directory, inside its container (the only place it may bind a
+    /// socket); nil for an app that isn't sandboxed.
+    nonisolated static func sandboxContainerDirectory(environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
+        guard environment["APP_SANDBOX_CONTAINER_ID"] != nil else { return nil }
+        return NSTemporaryDirectory()
     }
 
     private static func failure(_ call: String) -> DebugError {
@@ -132,10 +183,11 @@ final class DebugLocalSocketListener: @unchecked Sendable {
 
     /// Removes sockets and records left by processes that are gone (an app that crashed or was
     /// killed never ran `cancel()`).
-    private static func sweep(_ directory: String) {
+    private static func sweep(_ directory: String, prefix: String = "") {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return }
-        for name in names where name.hasSuffix(".sock") || name.hasSuffix(".json") {
-            guard let dash = name.firstIndex(of: "-"), let pid = pid_t(name[..<dash]), pid > 0 else { continue }
+        for name in names where name.hasPrefix(prefix) && (name.hasSuffix(".sock") || name.hasSuffix(".json")) {
+            let stem = name.dropFirst(prefix.count)
+            guard let dash = stem.firstIndex(of: "-"), let pid = pid_t(stem[..<dash]), pid > 0 else { continue }
             if kill(pid, 0) != 0, errno == ESRCH {
                 unlink((directory as NSString).appendingPathComponent(name))
             }

@@ -139,6 +139,17 @@ import Testing
         #expect(!allows("allow", true, false), "the variable cannot turn it on outside the Simulator")
     }
 
+    /// A Debug build lets in a caller that proved who it is, on any device, so an agent can test it
+    /// unattended; a tokenless Debug build and every Release build still ask.
+    @Test func aDebugBuildLetsAuthenticatedCallersIn() {
+        let allows = DebugTraceServer.debugBuildAutoApproves
+        #expect(allows(nil, true, true))
+        #expect(!allows("ask", true, true), "DEBUGTRACE_APPROVE=ask brings the prompts back")
+        #expect(!allows(nil, true, false), "a Debug build without a token is open to anyone, so it asks")
+        #expect(!allows(nil, false, true), "a Release build always asks")
+        #expect(!allows("allow", false, true), "the variable cannot turn it on in a Release build")
+    }
+
     @Test func anAppWithoutModulesKeepsItsFullListing() async throws {
         let (server, client) = try await start()
         defer { server.stop() }

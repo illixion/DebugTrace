@@ -278,6 +278,8 @@ public final class DebugTraceServer {
     /// The TCP listener this run opens: `configuration.binding`, or for `.local` none unless a
     /// launch asked for one. Set by `start()`.
     private var tcpBinding: Binding = .none
+    /// Whether a Debug build's automatic access grant was logged yet this launch.
+    private var loggedAutomaticAccess = false
     private let queue = DispatchQueue(label: "DebugTraceServer")
     private lazy var mcp = MCPHandler(server: self)
     private lazy var approvals = DebugApprovals(mode: configuration.approval, playsSound: configuration.approvalSound)
@@ -1122,12 +1124,48 @@ public final class DebugTraceServer {
         #endif
     }
 
+    /// A build compiled in the Debug configuration (`build-and-sign --debug`, or Xcode's Run)
+    /// doesn't ask either, on any device, so an agent can test it with nobody there to tap
+    /// Allow: debug access, code changes and screen capture are all granted, and each grant is
+    /// logged. Only for a caller that proved who it is: this build's token (the key ledger on
+    /// the Mac that built it), an enrolled transport credential, or the Mac's own uid-checked
+    /// local socket. A Debug build with no token (run from Xcode without build-and-sign's
+    /// credential) is open to anyone who finds its port, so it keeps asking.
+    /// `DEBUGTRACE_APPROVE=ask` in the launch environment brings the prompts back. Applies to the
+    /// default `.ask` mode only: an app's `.custom` handler (its own access setting) still decides.
+    /// Release builds, including build-and-sign's default dev build, always ask.
+    nonisolated static func debugBuildAutoApproves(environment: String?, debugBuild: Bool, authenticated: Bool) -> Bool {
+        debugBuild && authenticated && environment != "ask"
+    }
+
+    private nonisolated static var isDebugBuild: Bool {
+        #if DEBUG
+        true
+        #else
+        false
+        #endif
+    }
+
     /// Nil when the person at the device has allowed this client (for this launch, or for
     /// this one patch).
     private func approve(_ request: HTTPRequest, purpose: DebugApprovalRequest.Purpose = .access,
                          detail: String? = nil) async -> DebugError? {
-        if Self.simulatorAutoApproves(environment: ProcessInfo.processInfo.environment["DEBUGTRACE_SIMULATOR_APPROVE"],
+        let environment = ProcessInfo.processInfo.environment
+        if Self.simulatorAutoApproves(environment: environment["DEBUGTRACE_SIMULATOR_APPROVE"] ?? environment["DEBUGTRACE_APPROVE"],
                                       fromLoopback: request.fromLoopback, simulator: Self.isSimulator) {
+            return nil
+        }
+        // Reached only once the request passed `authenticate`, so on a server with a token it holds it.
+        let authenticated = token != nil || request.client != nil || request.fromLocalSocket
+        if case .ask = configuration.approval,
+           Self.debugBuildAutoApproves(environment: environment["DEBUGTRACE_APPROVE"], debugBuild: Self.isDebugBuild,
+                                       authenticated: authenticated) {
+            // Every patch and capture is logged; access, which every request needs, once per launch.
+            if purpose != .access || !loggedAutomaticAccess {
+                if purpose == .access { loggedAutomaticAccess = true }
+                let what = switch purpose { case .access: "debug access"; case .codePatching: "a code change"; case .screenCapture: "a screen capture" }
+                log.notice("DebugTraceServer: allowed \(what, privacy: .public) without asking (Debug build)")
+            }
             return nil
         }
         // A transport's client goes by the name its enrollment gave it, never by

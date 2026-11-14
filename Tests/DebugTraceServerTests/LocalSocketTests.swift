@@ -106,6 +106,26 @@ import Testing
         #expect(!server.isRunning)
     }
 
+    /// A sandboxed app may bind only inside its container: the socket goes there, and the name
+    /// beside the record is a symlink that clients connect through unchanged.
+    @Test func aSocketInTheContainerIsReachedThroughALinkBesideTheRecord() async throws {
+        let container = "/tmp/dtc-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: container, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: container) }
+        let listener = try DebugLocalSocketListener(directory: directory, info: [:], queue: .main,
+                                                    containerDirectory: container, alwaysInContainer: true) { connection in
+            connection.sendAndClose(Data("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".utf8)) {}
+        }
+        #expect(listener.boundPath.hasPrefix(container + "/debugtrace-\(getpid())-"))
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: listener.path) == listener.boundPath)
+        #expect(try await Self.exchange(listener.path, "GET", "/").status == 204)
+
+        listener.cancel()
+        #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: listener.path)) == nil)
+        #expect(!FileManager.default.fileExists(atPath: listener.boundPath))
+        #expect(!FileManager.default.fileExists(atPath: listener.infoPath))
+    }
+
     @Test func largeRepliesArriveWhole() async throws {
         let server = try await start()
         defer { server.stop() }
