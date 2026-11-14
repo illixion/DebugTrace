@@ -108,6 +108,12 @@ returns (every candidate when it filters on `contains`).
   before keeping anything. On a mismatch capture stays off and `DebugLogReader.read`
   falls back to `OSLogStore`; `_logs` says which in `system.capturing`.
 - Release builds, and apps that set `includesSystemLog: false`, never install it.
+- It is compiled in only when `DEBUGTRACE_DEVELOPMENT_BUILD` is set: the package sets it
+  for the Debug configuration (Xcode runs, `swift test`), and Apparition's builder passes
+  `GCC_PREPROCESSOR_DEFINITIONS=$(inherited) DEBUGTRACE_DEVELOPMENT_BUILD=1` to
+  `xcodebuild`, so `build-and-sign` and Store deploys get it in Release too. An App Store
+  archive gets a stub, so the binary never names `os_log_set_hook`; `_logs` reports
+  `system.compiledIn: false` there.
 
 **Privacy is the design constraint, not a filter bolted on.** Cloud LLMs read these logs
 over the server, and the same traces are meant for App Store user support.

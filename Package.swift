@@ -33,8 +33,14 @@ let package = Package(
         // Re-exports DebugLog, and is one sink on it plus the readers.
         .target(name: "DebugTrace", dependencies: ["DebugLog", "DebugTraceSystemLog"]),
         // The unified log captured in process: C, because its hook runs inside
-        // every os_log call in the app, on the logging thread.
-        .target(name: "DebugTraceSystemLog"),
+        // every os_log call in the app, on the logging thread. The hook uses a
+        // private libsystem_trace symbol, so it is compiled in only for
+        // development builds: Debug here, and Release builds by Apparition's
+        // builder (build-and-sign, Store deploys), which pass
+        // DEBUGTRACE_DEVELOPMENT_BUILD=1 on the xcodebuild command line. An
+        // App Store archive gets a stub without the symbol's name.
+        .target(name: "DebugTraceSystemLog",
+                cSettings: [.define("DEBUGTRACE_DEVELOPMENT_BUILD", to: "1", .when(configuration: .debug))]),
         .target(name: "DebugTraceUI", dependencies: ["DebugTrace"]),
         .target(name: "DebugTraceServer", dependencies: ["DebugTrace", "DebugTraceSampler"]),
         // `_profile`'s stack walker: C, because the code that runs while another

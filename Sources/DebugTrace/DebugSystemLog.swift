@@ -19,6 +19,9 @@ import Foundation
 ///   `DebugTrace.configuration`) on: lines logged before it are not held.
 /// - Private arguments are never copied, so they read `<private>`, as in the
 ///   log store.
+/// - Compiled in only for development builds (`DEBUGTRACE_DEVELOPMENT_BUILD`:
+///   Debug, or Apparition's builder), so an App Store archive doesn't name
+///   the private symbol.
 /// - The hook's message layout is private. `start` checks it with a probe
 ///   message and stays off on a mismatch, and `DebugLogReader.read` then
 ///   falls back to `OSLogStore`.
@@ -27,6 +30,8 @@ public enum DebugSystemLog {
     public static let byteCapacity = 8 * 1024 * 1024
 
     public struct Stats: Sendable, Codable {
+        /// False in a build for distribution, which leaves the hook out.
+        public let compiledIn: Bool
         public let capturing: Bool
         public let count: Int
         public let bytes: Int
@@ -78,7 +83,7 @@ public enum DebugSystemLog {
         startLock.lock()
         let since = startedAt
         startLock.unlock()
-        return Stats(capturing: isCapturing, count: raw.count, bytes: raw.bytes, evicted: Int(raw.evicted),
+        return Stats(compiledIn: dt_syslog_compiled_in(), capturing: isCapturing, count: raw.count, bytes: raw.bytes, evicted: Int(raw.evicted),
                      capacity: raw.capacity, byteCapacity: raw.byte_capacity, since: since.map(DebugTime.iso))
     }
 

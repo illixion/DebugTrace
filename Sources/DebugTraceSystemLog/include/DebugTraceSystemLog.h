@@ -29,6 +29,10 @@ typedef struct {
     uint64_t dropped;       // too large to keep
 } dt_syslog_stats;
 
+/// Whether this build carries the hook: development builds only (see
+/// Package.swift). Without it every other call is a no-op.
+bool dt_syslog_compiled_in(void);
+
 /// Installs the hook (libsystem_trace's private `os_log_set_hook`) and
 /// starts keeping messages at info level and above, from now on. Checks the
 /// hook's message layout with a probe message first and stays off if it is

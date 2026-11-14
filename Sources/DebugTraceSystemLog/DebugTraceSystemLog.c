@@ -7,6 +7,30 @@
 #include <string.h>
 #include <time.h>
 
+
+#if !DEBUGTRACE_DEVELOPMENT_BUILD
+
+// A build for distribution: no hook, and no private symbol name in the
+// binary. Every read falls back to OSLogStore (and release builds refuse the
+// system log anyway).
+bool dt_syslog_compiled_in(void) { return false; }
+bool dt_syslog_start(size_t capacity, size_t byte_capacity) { (void)capacity; (void)byte_capacity; return false; }
+bool dt_syslog_capturing(void) { return false; }
+void dt_syslog_stop(void) {}
+void dt_syslog_set_limits(size_t capacity, size_t byte_capacity) { (void)capacity; (void)byte_capacity; }
+void dt_syslog_get_stats(dt_syslog_stats *stats) { memset(stats, 0, sizeof(*stats)); }
+size_t dt_syslog_snapshot(const dt_syslog_record ***out, dt_syslog_stats *stats) {
+    if (stats) memset(stats, 0, sizeof(*stats));
+    *out = NULL;
+    return 0;
+}
+void dt_syslog_release(const dt_syslog_record **records, size_t count) { (void)count; free(records); }
+char *dt_syslog_format(const dt_syslog_record *record) { (void)record; return NULL; }
+
+#else
+
+bool dt_syslog_compiled_in(void) { return true; }
+
 // The message libsystem_trace hands a hook. Private, so only the fields read
 // here are named, at the offsets measured on macOS 27 / iOS 27; the probe in
 // dt_syslog_start checks them before anything is kept.
@@ -289,3 +313,5 @@ char *dt_syslog_format(const dt_syslog_record *record) {
     message.category = record->category;
     return copy_string(&message);
 }
+
+#endif
