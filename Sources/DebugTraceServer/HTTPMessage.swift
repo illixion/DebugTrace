@@ -11,9 +11,22 @@ struct HTTPRequest: Sendable {
     let query: [String: String]
     let headers: [String: String]
     let body: Data
-    /// Whether the connection came from this device's own loopback interface. Set by the server
-    /// from the connection, never parsed from the request.
-    var fromLoopback = false
+    /// Where a connection came from, as the server saw it.
+    enum Origin: Sendable, Equatable {
+        /// Another machine, or a peer the server couldn't place.
+        case network
+        /// This device's own loopback interface.
+        case loopback
+        /// The `.local` binding's Unix socket: a process of this user on this Mac.
+        case localSocket
+    }
+
+    /// Set by the server from the connection, never parsed from the request.
+    var origin: Origin = .network
+    /// Whether the connection came from this device's own loopback interface.
+    var fromLoopback: Bool { origin == .loopback }
+    /// Whether it came over the `.local` binding's Unix socket.
+    var fromLocalSocket: Bool { origin == .localSocket }
     /// Who a transport established the caller to be (`DebugTraceServer.Transport`). Nil on the
     /// plain-HTTP listener. Set by the server from the connection, never parsed from the request.
     var client: DebugTraceServer.Client?

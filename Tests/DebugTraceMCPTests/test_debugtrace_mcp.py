@@ -509,3 +509,128 @@ class ListingReachesNoApp(unittest.TestCase):
             self.assertIn("Hypnos", result["content"][0]["text"])
         finally:
             mcp.all_sessions, mcp.request = saved
+
+
+class LocalSockets(unittest.TestCase):
+    """Mac apps on the `.local` binding: a Unix socket and a record beside it, no network port."""
+
+    def setUp(self):
+        import tempfile
+        # Short: a socket path is limited to 103 bytes.
+        self.dir = tempfile.mkdtemp(dir="/tmp", prefix="dts")
+        self.keys = tempfile.mkdtemp()
+        self._saved = (mcp.SOCKET_DIR, mcp.KEY_DIR, mcp.recent_discoveries, mcp.session_records, mcp.paired_sessions)
+        mcp.SOCKET_DIR, mcp.KEY_DIR = self.dir, self.keys
+        mcp.recent_discoveries = lambda max_age=5.0: []
+        mcp.session_records = lambda: []
+        mcp.paired_sessions = lambda: []
+        self.servers = []
+
+    def tearDown(self):
+        mcp.SOCKET_DIR, mcp.KEY_DIR, mcp.recent_discoveries, mcp.session_records, mcp.paired_sessions = self._saved
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
+
+    def serve(self, name="%d-1" % os.getpid(), record=None, seen=None):
+        """A stand-in app on a real Unix socket, answering every request with `_info`."""
+        import socketserver, threading, http.server
+        seen = seen if seen is not None else []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def address_string(self):
+                return "local"
+
+            def log_message(self, *args):
+                pass
+
+            def handle_one(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                seen.append((self.command, self.path, self.headers.get("Authorization"), self.rfile.read(length)))
+                body = json.dumps({"ok": True, "data": {"app": {"bundleId": "com.example.mac"}}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = handle_one
+
+        class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+            daemon_threads = True
+
+        path = os.path.join(self.dir, name + ".sock")
+        server = Server(path, Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.servers.append(server)
+        record = record if record is not None else {"bundleId": "com.example.mac", "appName": "MacApp",
+                                                     "keyId": "k1", "tokenRequired": True, "socket": "/elsewhere"}
+        with open(os.path.join(self.dir, name + ".json"), "w") as handle:
+            json.dump(record, handle)
+        return path, seen
+
+    def ledger(self, key_id, **record):
+        with open(os.path.join(self.keys, f"{key_id}.json"), "w") as handle:
+            json.dump(record, handle)
+
+    def test_a_local_app_is_listed_from_its_record_with_the_ledger_token(self):
+        path, _ = self.serve()
+        self.ledger("k1", commandToken="tok", build="abc")
+        session, = mcp.all_sessions()
+        self.assertEqual(session["source"], "local")
+        # The socket beside the record, not the path the record names.
+        self.assertEqual(session["url"], "unix:" + path)
+        self.assertEqual(session["token"], "tok")
+        self.assertTrue(session["attachable"])
+        self.assertEqual(session["build"], "abc")
+        self.assertEqual(session["device"], mcp.THIS_MAC)
+        self.assertNotIn("token", mcp.describe(session))
+        self.assertEqual(mcp.describe(session)["inject"]["ready"], "unknown")
+
+    def test_requests_go_over_the_socket_with_a_plain_bearer(self):
+        _, seen = self.serve()
+        self.ledger("k1", commandToken="tok")
+        session = mcp.verified(mcp.resolve("MacApp"))
+        status, _, raw = mcp.request(session, "/_call", {"name": "_info", "arguments": {}})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["data"]["app"]["bundleId"], "com.example.mac")
+        self.assertEqual(seen[0][:3], ("GET", "/_info", "Bearer tok"))
+        self.assertEqual(seen[-1][0], "POST")
+        self.assertEqual(json.loads(seen[-1][3])["name"], "_info")
+
+    def test_dead_processes_and_unknown_builds(self):
+        self.serve(name="99999999-1")  # no such pid
+        self.assertEqual(mcp.all_sessions(), [])
+        self.serve()
+        session, = mcp.all_sessions()  # k1 is not in the ledger
+        self.assertFalse(session["attachable"])
+        self.assertIn("ledger", session["reason"])
+        self.assertNotIn("token", session)
+
+    def test_an_open_server_needs_no_token(self):
+        self.serve(record={"bundleId": "com.example.mac", "appName": "MacApp", "tokenRequired": False})
+        session, = mcp.all_sessions()
+        self.assertTrue(session["attachable"])
+        self.assertNotIn("token", session)
+
+    def test_the_socket_wins_over_the_same_builds_advertisement(self):
+        self.serve()
+        self.ledger("k1", commandToken="tok")
+        mcp.recent_discoveries = lambda max_age=5.0: [{"appName": "MacApp", "bundleId": "com.example.mac", "keyId": "k1",
+                                                       "url": "http://mac:8642", "source": "bonjour", "attachable": True}]
+        session, = mcp.all_sessions()
+        self.assertEqual(session["source"], "local")
+
+    def test_listing_connects_to_no_socket(self):
+        self.serve()
+        self.ledger("k1", commandToken="tok")
+        saved = mcp.unix_request
+        def refuse(*args, **kwargs):
+            raise AssertionError("listing apps connected to an app")
+        mcp.unix_request = refuse
+        try:
+            result = call_tool("apps", {})
+            self.assertFalse(result.get("isError"), result)
+            self.assertIn("MacApp", result["content"][0]["text"])
+        finally:
+            mcp.unix_request = saved

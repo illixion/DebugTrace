@@ -21,7 +21,7 @@ still works:
     panel(app, name, controls)    a tuning panel the user drives from the Apparition Store page
     inject(app, files?, run?)     apply edited Swift source to the running app, no rebuild
 
-Apps are found two ways: the session records above, and Bonjour. Every dev
+Apps are found three ways: the session records above, the local sockets below, and Bonjour. Every dev
 build that build-and-sign signs starts its server on each launch and
 advertises it as _debugtrace._tcp. The record names nothing: it carries a
 random nonce and a tag over it under the build's token, so only the key ledger
@@ -36,7 +36,13 @@ advertising, Bonjour can reattach it to the original launch record by its
 build key id. This preserves the build's injection metadata without listing a
 server that is no longer advertising.
 
-A third way is a pairing. A copy of an app from its public release has no
+A Mac app serves its own Mac over a Unix socket instead of a network port (DebugTrace's `.local`
+binding, the default on macOS): `<pid>-<n>.sock` in ~/.local/state/debugtrace/sockets, with a
+`<pid>-<n>.json` beside it naming the app and its build's key id. Listing that directory finds them
+without a request to any app, the ledger gives each build's token, and since nothing crosses a
+network the token goes as a plain bearer.
+
+A fourth way is a pairing. A copy of an app from its public release has no
 build token, but may offer "Allow debugging from a computer" in its Settings
 (RAVESDK's RAVEDebugAccess). `debugtrace-mcp pair` finds such an app while its
 pairing screen is open, shows six digits to compare with the device, and
@@ -60,12 +66,14 @@ fallback for servers started some other way. Standard library only.
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import atexit
 import os
 import re
 import select
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -77,11 +85,14 @@ STATE_DIR = os.path.expanduser(os.environ.get("DEBUGTRACE_STATE_DIR", "~/.local/
 SESSIONS_DIR = os.path.join(STATE_DIR, "sessions")
 # Apps this Mac was paired with on the device (RAVEDebugAccess): one record each, written by the helper.
 PAIRED_DIR = os.path.join(STATE_DIR, "paired")
+# Mac apps on the `.local` binding: a Unix socket and a record per server (DebugLocalSocketListener).
+SOCKET_DIR = os.path.expanduser(os.environ.get("DEBUGTRACE_SOCKET_DIR") or os.path.join(STATE_DIR, "sockets"))
+THIS_MAC = os.uname().nodename.split(".")[0]
 TOKEN_FILE = os.path.expanduser(os.environ.get("DEBUGTRACE_TOKEN_FILE", "~/.config/debugtrace/token"))
 KEY_DIR = os.path.expanduser(os.environ.get("DEBUGTRACE_KEY_DIR") or os.path.join(
     os.environ.get("XDG_STATE_HOME") or "~/.local/state", "debugtrace", "keys"))
 SERVICE_TYPE = "_debugtrace._tcp"
-CLIENT_NAME = os.environ.get("DEBUGTRACE_CLIENT_NAME") or f"An agent on {os.uname().nodename.split('.')[0]}"
+CLIENT_NAME = os.environ.get("DEBUGTRACE_CLIENT_NAME") or f"An agent on {THIS_MAC}"
 BROWSE_SECONDS = float(os.environ.get("DEBUGTRACE_BROWSE_SECONDS", "1.5"))
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 CALL_TIMEOUT_SECONDS = 200
@@ -441,6 +452,90 @@ def discovered_sessions(services=None):
     return sessions
 
 
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
+_SOCKET_RECORD = re.compile(r"^(\d+)-(\d+)\.json$")
+
+
+def local_sessions():
+    """Mac apps serving this Mac over a Unix socket (the `.local` binding), from the records
+    beside the sockets alone: listing sends no request to any app. A record is only a claim,
+    like an advertisement, but only this user can write that directory, and that user can read
+    the ledger anyway, so its build's token goes to the socket as a plain bearer. `verified()`
+    still checks which app answers before the first call."""
+    sessions = []
+    try:
+        names = sorted(os.listdir(SOCKET_DIR))
+    except OSError:
+        return sessions
+    for name in names:
+        match = _SOCKET_RECORD.match(name)
+        if not match or not pid_alive(int(match.group(1))):
+            continue
+        # The socket beside the record, never a path the record names.
+        path = os.path.join(SOCKET_DIR, name[:-5] + ".sock")
+        try:
+            if not stat.S_ISSOCK(os.stat(path).st_mode):
+                continue
+            with open(os.path.join(SOCKET_DIR, name)) as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        ledger = ledger_record(record.get("keyId")) or {}
+        session = {
+            "appName": record.get("appName") or record.get("bundleId") or "An app",
+            "bundleId": record.get("bundleId"), "build": ledger.get("build") or record.get("build"),
+            "version": record.get("version"), "keyId": record.get("keyId"), "device": THIS_MAC,
+            "startedAt": record.get("startedAt"), "source": "local", "url": "unix:" + path, "proof": False,
+        }
+        if not record.get("tokenRequired"):
+            session["attachable"] = True  # an Xcode run with DEBUGTRACE_SERVER=1: no token to give
+        elif ledger.get("commandToken"):
+            session["token"] = ledger["commandToken"]
+            session["attachable"] = True
+        else:
+            session["attachable"] = False
+            session["reason"] = ("built on another Mac, or before per-build tokens: not in this Mac's key ledger"
+                                 if not ledger else "this build has no command token; rebuild it with build-and-sign")
+        sessions.append(session)
+    return sessions
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over a Unix socket: a `.local` Mac app."""
+
+    def __init__(self, path, timeout):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.unix_path)
+
+
+def unix_request(path, method, target, headers, data):
+    connection = UnixHTTPConnection(path, CALL_TIMEOUT_SECONDS)
+    try:
+        connection.request(method, target, body=data, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.getheader("Content-Type", ""), response.read()
+    finally:
+        connection.close()
+
+
 _discovery = {"at": 0.0, "sessions": []}
 
 
@@ -490,8 +585,14 @@ def all_sessions():
     records = session_records()
     sessions = [s for s in records if not s.get("_consoleEnded")]
     inactive = [s for s in records if s.get("_consoleEnded")]
+    local = local_sessions()
+    sessions += local
     seen = {(s.get("bundleId"), _port(s.get("url", ""))) for s in sessions}
+    # A Mac app widened to the network also advertises: its socket is the better way in.
+    local_keys = {s.get("keyId") for s in local if s.get("keyId")}
     for found in recent_discoveries():
+        if found.get("keyId") in local_keys:
+            continue
         if (found.get("bundleId"), _port(found["url"])) not in seen:
             # A dead devicectl streamer is not proof that its app stopped.
             # Only restore its project/inject paths when the signed build key
@@ -624,7 +725,7 @@ def describe(session):
                              "open with debugging from a computer allowed")
         described["inject"] = {"ready": False, "note": "a paired copy can't be live-patched: that needs a build "
                                                        "from build-and-sign --inject"}
-    elif session.get("source") == "bonjour":
+    elif session.get("source") in ("bonjour", "local"):
         described["inject"] = {"ready": "unknown", "note": "attached without a launch record; `inject` finds out when called, "
                                                            "and rebuilds and relaunches it with --inject if it has to"}
     else:
@@ -771,6 +872,12 @@ def request(session, path, body=None):
         headers["Authorization"] = signed_authorization(session, value, "POST" if body is not None else "GET", path, data or b"")
     elif value:
         headers["Authorization"] = f"Bearer {value}"
+    if session["url"].startswith("unix:"):
+        try:
+            return unix_request(session["url"][len("unix:"):], "POST" if body is not None else "GET", path, headers, data)
+        except OSError as error:
+            raise ToolError(f"{session.get('appName')} did not answer on its local socket: {error}",
+                            "the app may have quit; open it again, then call `apps`", "not-running")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=CALL_TIMEOUT_SECONDS) as response:

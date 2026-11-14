@@ -16,7 +16,7 @@ up in all three. That is the whole design.
 | `DebugLog` | `Sources/DebugLog` | the logging facility: `DebugLogger`, `DebugLogMessage`, `DebugLogHub` + `DebugLogSink`, the system sink and the ring `DebugLogBuffer`. No dependencies, builds on Linux. Logging-only packages link just this. |
 | `DebugTrace` | `Sources/DebugTrace` | re-exports `DebugLog`; `DebugSurface` registry with `DebugEndpoint`/`DebugParameter`, trace builder (staged: `stage` then `seal`) and zip, HPKE `.trace` encryption, log reader, `DebugSystemLog` (the unified log captured in process through the C hook target `DebugTraceSystemLog`), breadcrumbs, `DebugCrashReports` (MetricKit intake), redactor, credential. Links only `DebugLog` and `DebugTraceSystemLog`. |
 | `DebugTraceUI` | `Sources/DebugTraceUI` | `DebugTraceView`/`DebugTraceButton`, `DebugApprovalWindow`, `DebugPatchRefresh` (`@PatchRefresh` and friends) |
-| `DebugTraceServer` | `Sources/DebugTraceServer` | HTTP + MCP listener, approval, `_profile` (`DebugProfiler` over the C walker `DebugTraceSampler`), `_screenshot`/`_screen` (`DebugScreenCapture`), patch-runtime loader |
+| `DebugTraceServer` | `Sources/DebugTraceServer` | HTTP + MCP listener (TCP, or on macOS the `.local` Unix socket, `DebugLocalSocket.swift`), approval, `_profile` (`DebugProfiler` over the C walker `DebugTraceSampler`), `_screenshot`/`_screen` (`DebugScreenCapture`), patch-runtime loader |
 | `DebugTraceInject` | `Sources/DebugTraceInject` | `_inject` / `_patches`: loads a signed patch dylib. Embedded by `build-and-sign --inject`, never linked by apps. |
 | `debugtrace-mcp` | `Tools/debugtrace-mcp` | the `apps` MCP server every agent uses (stdio, no dependencies): `apps`, `help`, `call`, `trace`, `inject`; `pair` / `paired` / `forget` hand to RAVESDK's `Tools/rave-debug` for apps that offer debug access as a setting |
 | `debugtrace-symbolicate` | `Tools/debugtrace-symbolicate` | resolves MetricKit and .ips reports against immutable per-build dSYMs; also reads legacy app/device slots |
@@ -34,7 +34,7 @@ Tests: `Tests/DebugLogTests` (also run on Linux), `Tests/DebugTraceTests`, `…S
 | Briefing an agent to integrate an app | [delegating-an-integration.md](Docs/delegating-an-integration.md) |
 | `DebugLog` (the facility: emitters, sinks, which product to link), `DebugLogger`, privacy levels, release mode | [logging-and-privacy.md](Docs/logging-and-privacy.md) |
 | Endpoint design rules, the envelope, MCP | [endpoints.md](Docs/endpoints.md) |
-| When the server runs, tokens, approval, Bonjour, transports, public builds, confidential profile | [server-and-security.md](Docs/server-and-security.md) |
+| When the server runs, tokens, approval, Bonjour, the Mac's local socket, transports, public builds, confidential profile | [server-and-security.md](Docs/server-and-security.md) |
 | `_screenshot`, `_screen` and the other ways to inspect a broken app | [inspecting-a-running-app.md](Docs/inspecting-a-running-app.md) |
 | `inject`, the rewriter, SwiftUI refresh | [live-patching.md](Docs/live-patching.md) |
 | Trace layout, signing, upload | [traces.md](Docs/traces.md) |

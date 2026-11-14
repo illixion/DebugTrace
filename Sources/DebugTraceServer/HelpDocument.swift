@@ -13,8 +13,10 @@ enum HelpDocument {
     /// process that hosts several modules (Nexus) lists what belongs to none of them and, per
     /// module, only the names: its endpoints would otherwise be a reply of a few hundred entries.
     static func build(catalog: [DebugEndpoint], baseURL: String, tokenRequired: Bool, only: String?,
-                      module: String? = nil) -> JSONValue {
-        let auth = tokenRequired ? " -H \"Authorization: Bearer $DEBUG_TOKEN\"" : ""
+                      module: String? = nil, unixSocket: String? = nil) -> JSONValue {
+        // Over the `.local` binding's socket every curl line needs to say where to connect.
+        let socket = unixSocket.map { " --unix-socket '\($0)'" } ?? ""
+        let auth = socket + (tokenRequired ? " -H \"Authorization: Bearer $DEBUG_TOKEN\"" : "")
         var modules: [String] = []
         for module in catalog.compactMap(\.module) where !modules.contains(module) { modules.append(module) }
         let summarized = only == nil && module == nil && !modules.isEmpty
@@ -38,6 +40,7 @@ enum HelpDocument {
                 "platform": .string(info.app.platform),
             ],
             "baseUrl": .string(baseURL),
+            "unixSocket": unixSocket.map(JSONValue.string) ?? .null,
             "auth": tokenRequired
                 ? ["required": true, "header": "Authorization: Bearer <token>",
                    "note": "the token is per build; the app store server's ledger has it for this bundle id and build"]

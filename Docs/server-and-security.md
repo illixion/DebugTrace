@@ -24,6 +24,8 @@ replacing a `shared` server already running, and `DebugTraceServer.stopShared()`
 `startIfRequested()` stays the call for launch; the two don't conflict, because a build the
 launch started a server for keeps that one.
 
+- **A Mac app opens no port** (the `.local` binding, the default on macOS). See
+  [The Mac: a local socket, not a port](#the-mac-a-local-socket-not-a-port).
 - **No Local Network prompt in shipped apps.** The prompt comes from binding the listener.
   build-and-sign adds `NSLocalNetworkUsageDescription` and `NSBonjourServices`
   (`_debugtrace._tcp`) to the Info.plist of the dev builds it signs, only when absent. An app's
@@ -143,7 +145,8 @@ text and locations are personal.
 - **Browsers are refused.** Any non-GET request carrying `Origin` gets a 403, so a web page
   can't POST commands through the user's browser. No CORS headers are sent. The old server
   sent `Access-Control-Allow-Origin: *`, which let any page read state.
-- **Binding.** `.network` prohibits cellular. `.loopback` is loopback only.
+- **Binding.** `.network` prohibits cellular. `.loopback` is loopback only. `.local` (macOS) is a
+  Unix socket only this user can open, and no port at all.
 - **Use Tailscale, not the LAN, from anywhere but home.** The server speaks plain HTTP, so on
   a LAN the bearer token, and the replies, cross the network in clear: anyone who can sniff
   it (open Wi-Fi, hotels, conferences) can replay the token, and copy the approved client's
@@ -164,6 +167,42 @@ headset, so it plays a three-note descending mallet chime when shown (the code-c
 `AudioServices` alert sound: an `AVAudioPlayer` activates the app's audio session and **pauses
 music in other apps** (seen on the Vision Pro, even with `mixWithOthers`); an alert sound only
 ducks it.
+
+## The Mac: a local socket, not a port
+
+On macOS `Configuration.binding` defaults to `.local` (`Binding.platformDefault`; `.network`
+everywhere else). The server listens on a Unix domain socket instead of a TCP port, so a Mac app
+being debugged from its own Mac opens nothing to the network: no Local Network or firewall prompt,
+no Bonjour record, no token on a wire.
+
+- **Where.** `~/.local/state/debugtrace/sockets/<pid>-<n>.sock` (from the account's real home;
+  `DEBUGTRACE_SOCKET_DIR` overrides it). The directory is 0700 and the socket 0600, and the server
+  also checks the peer's uid (`getpeereid`), so only this user's processes get in.
+- **Found by listing.** Beside the socket, `<pid>-<n>.json` (0600) names the app: `bundleId`,
+  `appName`, `version`, `build`, `keyId` (the build's ledger record), `tokenRequired`, `pid`,
+  `socket`, `startedAt`. `debugtrace-mcp` and the Apparition Store list the directory, skip records
+  whose pid is gone, and take the token from the ledger by `keyId`, so listing still sends no
+  request to any app. The socket wins over the same build's Bonjour advertisement.
+- **Same checks as TCP.** The bearer token (sent plain: nothing crosses a network, and anything
+  that could plant a fake record could read the ledger anyway) and "Allow debug access?" apply
+  unchanged. `DEBUGTRACE_SCREEN_CAPTURE=allow` is honoured for requests over the socket.
+- **Cleanup.** `stop()` removes both files; a crashed app's are swept by the next server to start.
+- **Logs** say `listening on local socket sockets/<pid>-<n>.sock`, never the `listening on port N`
+  wording build-and-sign reads (it doesn't launch Mac apps). `server.socketPath` has the path and
+  `port` is nil. Help over the socket gives curl lines with `--unix-socket`.
+- **Debugging from another Mac** is opt-in per launch: `DEBUGTRACE_BINDING=network` (or
+  `loopback`) in the environment, or the user default for an app opened from Finder:
+  `defaults write <bundle id> DebugTraceBinding network` (`defaults delete` to undo). That adds the
+  TCP listener beside the socket, with Bonjour and everything above. The override only widens
+  `.local`; an app that chose `.loopback` or `.network` keeps it.
+- **Fallback.** If the socket can't be made (a sandboxed app can't write to `~/.local/state`, or a
+  long home path overflows a socket address), the server logs why and listens on loopback TCP.
+- `.local` on iOS, tvOS or visionOS is refused by `start()`.
+
+Network.framework can connect to a Unix endpoint but not listen on one (an `NWListener` with
+`requiredLocalEndpoint = .unix(path:)` silently binds a TCP port instead), so the listener is a
+BSD socket with a dispatch source (`DebugLocalSocket.swift`), behind the same
+`DebugServerConnection` protocol `NWConnection` conforms to.
 
 ## Transports: an app's own listener
 

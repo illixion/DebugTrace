@@ -48,6 +48,38 @@ public final class DebugTraceServer {
         /// No plain-HTTP listener at all: the server answers only on its
         /// `transports`. For an app whose clients must come in encrypted.
         case none
+        /// macOS only: this Mac's own processes, over a Unix domain socket in
+        /// `~/.local/state/debugtrace/sockets` that only this user can open. No
+        /// network port, so no Local Network or firewall prompt and no Bonjour
+        /// record; `debugtrace-mcp` and the Apparition Store find it by listing
+        /// that directory. The default on macOS (`platformDefault`). A launch can
+        /// add a TCP listener for another Mac with `DEBUGTRACE_BINDING=network`
+        /// (or `loopback`) in the environment, or the `DebugTraceBinding`
+        /// user default (`defaults write <bundle id> DebugTraceBinding network`).
+        /// Elsewhere `start()` refuses it.
+        case local
+
+        /// `.local` on macOS, `.network` everywhere else: a Mac app is debugged
+        /// from its own Mac unless asked otherwise, a device from the Mac beside it.
+        public static var platformDefault: Binding {
+            #if os(macOS)
+            .local
+            #else
+            .network
+            #endif
+        }
+    }
+
+    /// The `.local` binding widened by a launch (`DEBUGTRACE_BINDING`, else the
+    /// `DebugTraceBinding` user default): whether to serve the Unix socket, and
+    /// which TCP listener to open beside it. Other bindings ignore the override.
+    nonisolated static func listeners(for binding: Binding, override: String?) -> (localSocket: Bool, tcp: Binding) {
+        guard binding == .local else { return (false, binding) }
+        switch override?.lowercased() {
+        case "network": return (true, .network)
+        case "loopback": return (true, .loopback)
+        default: return (true, .none)
+        }
     }
 
     /// Who is calling, as a `Transport` established it: the holder of one
@@ -178,7 +210,8 @@ public final class DebugTraceServer {
         public static let defaultPorts: ClosedRange<UInt16> = 8642...8691
 
         /// `ports: 0...0` picks any free port (tests); read it back from `start()`.
-        public init(ports: ClosedRange<UInt16> = Configuration.defaultPorts, binding: Binding = .network,
+        /// `binding` defaults to `.local` on macOS and `.network` elsewhere.
+        public init(ports: ClosedRange<UInt16> = Configuration.defaultPorts, binding: Binding = .platformDefault,
                     authentication: Authentication = .automatic, maxBodyBytes: Int = 1 << 20,
                     redactsResponses: Bool = true, allowedInRelease: Bool = false, advertises: Bool = true,
                     approval: DebugApproval = .ask, approvalTimeout: Duration = .seconds(60),
@@ -206,9 +239,20 @@ public final class DebugTraceServer {
 
     public let surface: DebugSurface
     public let configuration: Configuration
-    /// The plain-HTTP listener's port. Nil while stopped, and with `binding: .none`.
+    /// The plain-HTTP listener's port. Nil while stopped, with `binding: .none`, and with
+    /// `.local` unless a launch added a TCP listener.
     public private(set) var port: UInt16?
-    public var isRunning: Bool { listener != nil || transportListeners.values.contains { $0.listener != nil } }
+    /// The `.local` binding's Unix socket. Nil while stopped and for other bindings.
+    public var socketPath: String? {
+        #if os(macOS)
+        localListener?.path
+        #else
+        nil
+        #endif
+    }
+    public var isRunning: Bool {
+        listener != nil || socketPath != nil || transportListeners.values.contains { $0.listener != nil }
+    }
     /// The port each running transport bound, by `Transport.name`.
     public var transportPorts: [String: UInt16] { transportListeners.compactMapValues(\.port) }
 
@@ -226,6 +270,14 @@ public final class DebugTraceServer {
         var lastPort: UInt16?
     }
     private var transportListeners: [String: TransportListener] = [:]
+    #if os(macOS)
+    private var localListener: DebugLocalSocketListener?
+    /// Where the `.local` socket goes instead of `~/.local/state/debugtrace/sockets` (tests).
+    var localSocketDirectory: String?
+    #endif
+    /// The TCP listener this run opens: `configuration.binding`, or for `.local` none unless a
+    /// launch asked for one. Set by `start()`.
+    private var tcpBinding: Binding = .none
     private let queue = DispatchQueue(label: "DebugTraceServer")
     private lazy var mcp = MCPHandler(server: self)
     private lazy var approvals = DebugApprovals(mode: configuration.approval, playsSound: configuration.approvalSound)
@@ -394,9 +446,21 @@ public final class DebugTraceServer {
             throw DebugError(.unavailable, "nothing to listen on: binding is .none and no transport is configured",
                              hint: "give Configuration a transport, or a binding of .network or .loopback")
         }
+        if configuration.binding == .local, !Self.isMacOS {
+            throw DebugError(.unavailable, "binding .local is a Unix socket on the Mac; this platform has no use for one",
+                             hint: "use .network (the default here) or .loopback")
+        }
         if DebugTrace.privacy == .release && !configuration.allowedInRelease {
             throw DebugError(.forbidden, "the debug server does not run in release builds",
                              hint: "set Configuration.allowedInRelease, or capture a trace from the app instead")
+        }
+        let override = ProcessInfo.processInfo.environment["DEBUGTRACE_BINDING"].flatMap { $0.isEmpty ? nil : $0 }
+            ?? UserDefaults.standard.string(forKey: "DebugTraceBinding")
+        var (servesLocalSocket, tcp) = Self.listeners(for: configuration.binding, override: override)
+        if let override, !["local", "network", "loopback"].contains(override.lowercased()) {
+            log.error("DebugTraceServer: ignoring DEBUGTRACE_BINDING/DebugTraceBinding '\(override, privacy: .public)': use local, network or loopback")
+        } else if override != nil, configuration.binding != .local {
+            log.log("DebugTraceServer: ignoring DEBUGTRACE_BINDING/DebugTraceBinding: it widens only the .local binding, and this app chose its own")
         }
         if configuration.loadsPatchRuntime { DebugPatchRuntimeLoader.loadIfEmbedded(log: log) }
         if configuration.addsDiagnostics, surface.endpoint(named: "_profile") == nil { surface.register(DebugProfiler.endpoint) }
@@ -404,13 +468,29 @@ public final class DebugTraceServer {
         if configuration.addsDiagnostics, DebugTrace.privacy != .release {
             for endpoint in DebugScreenCapture.endpoints where surface.endpoint(named: endpoint.name) == nil { surface.register(endpoint) }
         }
-        if screenCaptureOptedOut {
-            log.log("DebugTraceServer: screen capture is allowed without asking (DEBUGTRACE_SCREEN_CAPTURE=allow, loopback)")
-        } else if ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"] != nil {
-            log.log("DebugTraceServer: ignoring DEBUGTRACE_SCREEN_CAPTURE: it applies only to a loopback server on macOS")
-        }
         do {
-            if configuration.binding != .none { try await listenPlain() }
+            #if os(macOS)
+            if servesLocalSocket {
+                do {
+                    try listenLocal()
+                } catch {
+                    // A sandboxed app can't write to ~/.local/state, and a long home path can
+                    // overflow a socket address: serve this Mac over loopback TCP instead,
+                    // which still opens nothing to the network.
+                    log.error("DebugTraceServer: no local socket (\(String(describing: error), privacy: .public)); listening on loopback instead")
+                    servesLocalSocket = false
+                    if tcp == .none { tcp = .loopback }
+                }
+            }
+            #endif
+            tcpBinding = tcp
+            let screenCapture = ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"]
+            if Self.screenCaptureOptOut(environment: screenCapture, binding: tcp, macOS: Self.isMacOS, overLocalSocket: servesLocalSocket) {
+                log.log("DebugTraceServer: screen capture is allowed without asking (DEBUGTRACE_SCREEN_CAPTURE=allow) for clients on this Mac")
+            } else if screenCapture != nil {
+                log.log("DebugTraceServer: ignoring DEBUGTRACE_SCREEN_CAPTURE: it applies only to a loopback or local-socket server on macOS")
+            }
+            if tcp != .none { try await listenPlain() }
             for transport in configuration.transports { try await listen(transport) }
         } catch {
             // Half a server is worse than none: a caller that asked for an
@@ -427,10 +507,10 @@ public final class DebugTraceServer {
         for candidate in candidates {
             do {
                 let parameters = NWParameters.tcp
-                switch configuration.binding {
+                switch tcpBinding {
                 case .loopback: parameters.requiredInterfaceType = .loopback
                 case .network: parameters.prohibitedInterfaceTypes = [.cellular]
-                case .none: return
+                case .none, .local: return
                 }
                 let info = Bundle.main.infoDictionary
                 var service: NWListener.Service?
@@ -460,6 +540,36 @@ public final class DebugTraceServer {
         throw DebugError(.unavailable, "every port in \(range) is in use",
                          hint: "other apps' debug servers hold them; stop one (each bas --mcp launch runs one)")
     }
+
+    #if os(macOS)
+    /// The `.local` binding's Unix socket, and the record beside it that tells clients which
+    /// app and build it is (the key id names the ledger record holding this build's token).
+    private func listenLocal() throws {
+        if localListener != nil { return }
+        let info = Bundle.main.infoDictionary ?? [:]
+        let bundleId = Bundle.main.bundleIdentifier ?? ProcessInfo.processInfo.processName
+        var record: [String: JSONValue] = [
+            "service": "debugtrace/1",
+            "bundleId": .string(bundleId),
+            "appName": .string((info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? ProcessInfo.processInfo.processName),
+            "tokenRequired": .bool(token != nil),
+            "startedAt": .string(DebugTime.iso(Date())),
+        ]
+        if let version = info["CFBundleShortVersionString"] as? String { record["version"] = .string(version) }
+        if let build = info["CFBundleVersion"] as? String { record["build"] = .string(build) }
+        if let keyId = DebugTrace.credential?.keyId { record["keyId"] = .string(keyId) }
+        let maxBody = configuration.maxBodyBytes
+        let listener = try DebugLocalSocketListener(directory: localSocketDirectory ?? DebugLocalSocketListener.directory(), info: record, queue: queue) { [weak self] connection in
+            Self.serve(connection, maxBodyBytes: maxBody, queue: self?.queue ?? .main) { result in
+                Task { @MainActor in self?.dispatch(result, on: connection) }
+            }
+        }
+        localListener = listener
+        let auth = token == nil ? "no token" : "bearer token required"
+        // Only the file name is public: the directory holds the account's name.
+        log.notice("listening on local socket sockets/\((listener.path as NSString).lastPathComponent, privacy: .public) (\(auth, privacy: .public)) — \(listener.path, privacy: .private)")
+    }
+    #endif
 
     /// Starts one transport's listener on the first free port of its range,
     /// or on `only` and nowhere else.
@@ -645,6 +755,10 @@ public final class DebugTraceServer {
         listener?.cancel()
         listener = nil
         port = nil
+        #if os(macOS)
+        localListener?.cancel()
+        localListener = nil
+        #endif
         for name in Array(transportListeners.keys) {
             transportListeners[name]?.listener?.cancel()
             transportListeners[name]?.listener = nil
@@ -654,16 +768,30 @@ public final class DebugTraceServer {
 
     // MARK: Connections
 
+    /// Reads one request from a connection that needs no opening message (the local socket),
+    /// giving up on a client that never finishes sending it.
+    private nonisolated static func serve(_ connection: any DebugServerConnection, maxBodyBytes: Int, queue: DispatchQueue,
+                                          completion: @escaping @Sendable (HTTPParseResult) -> Void) {
+        let received = OSAllocatedUnfairLock(initialState: false)
+        queue.asyncAfter(deadline: .now() + Self.requestReadTimeoutSeconds) {
+            if !received.withLock({ $0 }) { connection.cancel() }
+        }
+        receive(on: connection, buffer: Data(), maxBodyBytes: maxBodyBytes) { result in
+            received.withLock { $0 = true }
+            completion(result)
+        }
+    }
+
     private nonisolated static func receive(
-        on connection: NWConnection, buffer: Data, maxBodyBytes: Int,
+        on connection: any DebugServerConnection, buffer: Data, maxBodyBytes: Int,
         completion: @escaping @Sendable (HTTPParseResult) -> Void
     ) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+        connection.receiveChunk { data, ended in
             var buffer = buffer
             if let data { buffer.append(data) }
             let parsed = HTTPParser.parse(buffer, maxBodyBytes: maxBodyBytes)
             if case .needMore = parsed {
-                if error != nil || isComplete {
+                if ended {
                     connection.cancel()
                 } else {
                     receive(on: connection, buffer: buffer, maxBodyBytes: maxBodyBytes, completion: completion)
@@ -674,14 +802,14 @@ public final class DebugTraceServer {
         }
     }
 
-    private func dispatch(_ parsed: HTTPParseResult, on connection: NWConnection, client: Client? = nil) {
+    private func dispatch(_ parsed: HTTPParseResult, on connection: any DebugServerConnection, client: Client? = nil) {
         switch parsed {
         case .needMore:
             connection.cancel()
         case .invalid(let status, let message):
             send(errorResponse(DebugError(.invalidArgument, message), status: status), on: connection)
         case .complete(var request):
-            request.fromLoopback = Self.isLoopback(connection)
+            request.origin = connection.origin
             request.client = client
             Task { @MainActor in
                 let (response, after) = await self.respond(to: request)
@@ -690,12 +818,11 @@ public final class DebugTraceServer {
         }
     }
 
-    private func send(_ response: HTTPResponse, on connection: NWConnection,
+    private func send(_ response: HTTPResponse, on connection: any DebugServerConnection,
                       then after: (@MainActor @Sendable () -> Void)? = nil) {
-        connection.send(content: response.serialized(), completion: .contentProcessed { _ in
-            connection.cancel()
+        connection.sendAndClose(response.serialized()) {
             if let after { Task { @MainActor in after() } }
-        })
+        }
     }
 
     // MARK: Routing
@@ -892,13 +1019,14 @@ public final class DebugTraceServer {
 
     /// `DEBUGTRACE_SCREEN_CAPTURE=allow` in the launch environment skips the screen-capture
     /// prompt, for scripted runs on the developer's own Mac (a test harness taking screenshots
-    /// with nobody at the keyboard). Honoured only by a loopback server on macOS: there the
-    /// app and every client run on the Mac whose environment already chose. On iOS and
-    /// visionOS other apps can reach loopback, and a network server answers other machines,
-    /// so those always ask. Debug access and code patching are never affected.
+    /// with nobody at the keyboard). Honoured only on macOS, by a loopback server or for a
+    /// request over the `.local` binding's socket: there the app and every client run on the Mac
+    /// whose environment already chose. On iOS and visionOS other apps can reach loopback, and a
+    /// network server answers other machines, so those always ask. Debug access and code
+    /// patching are never affected.
     nonisolated static func screenCaptureOptOut(environment: String?, binding: Binding,
-                                                macOS: Bool) -> Bool {
-        environment == "allow" && binding == .loopback && macOS
+                                                macOS: Bool, overLocalSocket: Bool = false) -> Bool {
+        environment == "allow" && macOS && (binding == .loopback || overLocalSocket)
     }
 
     /// What is on screen is personal, so release privacy never serves it. `start()` leaves the
@@ -919,9 +1047,12 @@ public final class DebugTraceServer {
         #endif
     }
 
-    private lazy var screenCaptureOptedOut = Self.screenCaptureOptOut(
-        environment: ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"],
-        binding: configuration.binding, macOS: Self.isMacOS)
+    private func screenCaptureOptedOut(_ request: HTTPRequest) -> Bool {
+        // A request over TCP on a server that also listens on the network is not this Mac's
+        // own, so only a loopback-only server or the local socket counts.
+        Self.screenCaptureOptOut(environment: ProcessInfo.processInfo.environment["DEBUGTRACE_SCREEN_CAPTURE"],
+                                 binding: tcpBinding, macOS: Self.isMacOS, overLocalSocket: request.fromLocalSocket)
+    }
 
     /// Nil unless the person at the device has allowed what `name` does, when it is one of the
     /// endpoints that need more than debug access: loading code or capturing the screen (each asked every call, or once for 15 minutes).
@@ -934,7 +1065,7 @@ public final class DebugTraceServer {
         }
         if declared == .screenCapture || Self.screenCaptureEndpoints.contains(name) {
             if let refusal = Self.screenCaptureRefusal(privacy: DebugTrace.privacy) { return refusal }
-            if screenCaptureOptedOut { return nil }
+            if screenCaptureOptedOut(request) { return nil }
             let detail: String
             switch name {
             case "_screenshot": detail = "a screenshot of its windows"
@@ -989,16 +1120,6 @@ public final class DebugTraceServer {
         #else
         false
         #endif
-    }
-
-    /// Whether `connection`'s peer is this device's loopback interface.
-    private nonisolated static func isLoopback(_ connection: NWConnection) -> Bool {
-        guard case .hostPort(let host, _)? = connection.currentPath?.remoteEndpoint else { return false }
-        switch host {
-        case .ipv4(let address): return address.isLoopback
-        case .ipv6(let address): return address.isLoopback || address.asIPv4?.isLoopback == true
-        default: return false
-        }
     }
 
     /// Nil when the person at the device has allowed this client (for this launch, or for
@@ -1065,7 +1186,8 @@ public final class DebugTraceServer {
                     : "modules: \(surface.modules.joined(separator: ", ")); module=all lists every endpoint"))
         }
         let document = HelpDocument.build(catalog: servedCatalog, baseURL: baseURL(request),
-                                          tokenRequired: token != nil, only: only, module: module)
+                                          tokenRequired: token != nil, only: only, module: module,
+                                          unixSocket: request.fromLocalSocket ? socketPath : nil)
         return .json(200, document.serialized(pretty: request.query["pretty"] != "0"))
     }
 
@@ -1086,7 +1208,9 @@ public final class DebugTraceServer {
     }
 
     func baseURL(_ request: HTTPRequest) -> String {
-        "http://\(request.header("host") ?? "127.0.0.1:\(port ?? configuration.ports.lowerBound)")"
+        // Over the socket the Host header names nothing reachable: curl wants --unix-socket.
+        if request.fromLocalSocket { return "http://localhost" }
+        return "http://\(request.header("host") ?? "127.0.0.1:\(port ?? configuration.ports.lowerBound)")"
     }
 
     static func milliseconds(_ duration: Duration) -> Double {
@@ -1120,5 +1244,40 @@ public final class DebugTraceServer {
             pointer = ifa.ifa_next
         }
         return results
+    }
+}
+
+/// What the server needs of a connection: an `NWConnection` from a TCP listener or a transport,
+/// or the `.local` binding's Unix socket. One request in, one response out, then closed.
+protocol DebugServerConnection: AnyObject, Sendable {
+    /// The next bytes the peer sent, and whether nothing more will come.
+    func receiveChunk(_ completion: @escaping @Sendable (Data?, Bool) -> Void)
+    func sendAndClose(_ data: Data, completion: @escaping @Sendable () -> Void)
+    func cancel()
+    var origin: HTTPRequest.Origin { get }
+}
+
+extension NWConnection: DebugServerConnection {
+    func receiveChunk(_ completion: @escaping @Sendable (Data?, Bool) -> Void) {
+        receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+            completion(data, error != nil || isComplete)
+        }
+    }
+
+    func sendAndClose(_ data: Data, completion: @escaping @Sendable () -> Void) {
+        send(content: data, completion: .contentProcessed { _ in
+            self.cancel()
+            completion()
+        })
+    }
+
+    /// Loopback when the peer is this device's own loopback interface.
+    var origin: HTTPRequest.Origin {
+        guard case .hostPort(let host, _)? = currentPath?.remoteEndpoint else { return .network }
+        switch host {
+        case .ipv4(let address): return address.isLoopback ? .loopback : .network
+        case .ipv6(let address): return address.isLoopback || address.asIPv4?.isLoopback == true ? .loopback : .network
+        default: return .network
+        }
     }
 }
