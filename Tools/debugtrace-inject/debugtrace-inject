@@ -463,6 +463,10 @@ def run_compile(module, compiled):
             hint = (f"the {module} module in the build products was not built for live patching, so no patch can compile against it "
                     "(something rebuilt it without the patching flags, e.g. an `xcodebuild` pointed at build/DerivedData-inject): "
                     "relaunch with `build-and-sign --run --mcp --inject`")
+        elif any(a.endswith("DebugTraceRun.swift") for a in process.args):
+            # A `run` snippet sees Foundation and the app's modules only, not the frameworks the app's files import.
+            hint = ("the run snippet did not compile; it imports only Foundation and the app's modules, so begin it with the "
+                    "imports it needs (`import UIKit`, `import AVFoundation`, `import RealityKit`...) on their own lines")
         raise Failure(f"the patch for {module} did not compile", hint,
                       compileErrors=errors or result.stderr.splitlines()[-20:],
                       patchSource=[a for a in process.args if a.endswith(".swift")])
