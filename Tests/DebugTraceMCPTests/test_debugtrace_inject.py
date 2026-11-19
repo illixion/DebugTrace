@@ -682,6 +682,33 @@ nonisolated extension Library {
         self.assertEqual(report["added"], ["Plain.two()"])
         self.assertRegex(patch, r"@MainActor extension Plain \{\s*func two\(\)")
 
+    AVAILABLE = """@available(visionOS 26.0, iOS 26.0, *)
+final class Engine {
+    func start() -> Int { 1 }
+    struct Inner {
+        func deep() -> Int { 1 }
+    }
+}
+final class Plain {
+    func start() -> Int { 1 }
+}
+"""
+
+    def test_a_member_of_an_availability_gated_type_is_patched_through_an_extension_that_restates_it(self):
+        # Hypnos (2026-11-19): patching RAVEMedia's Pseudo3DStereoEngine failed with "'Pseudo3DStereoEngine'
+        # is only available in visionOS 26.0 or newer", because the patch's extension had no availability.
+        new = self.AVAILABLE.replace("func start() -> Int { 1 }", "func start() -> Int { 2 }").replace(
+            "func deep() -> Int { 1 }", "func deep() -> Int { 2 }")
+        report, patch = self.run_rewriter(new, old=self.AVAILABLE)
+        self.assertEqual(report["unpatchable"], [])
+        self.assertEqual(len(report["patched"]), 3, report)
+        gate = r"@available\(visionOS 26\.0, iOS 26\.0, \*\) "
+        self.assertRegex(patch, gate + r"extension Engine \{\s*@_dynamicReplacement\(for: start\(\)\)")
+        # A nested type inherits what its enclosing type is gated on.
+        self.assertRegex(patch, gate + r"extension Engine\.Inner \{\s*@_dynamicReplacement\(for: deep\(\)\)")
+        # A type without availability gets none.
+        self.assertRegex(patch, r"(?<!\) )extension Plain \{\s*@_dynamicReplacement\(for: start\(\)\)")
+
     def test_an_added_member_does_not_renumber_the_initializers(self):
         report, _ = self.run_rewriter(OLD.replace("var base = 1", "var base = 1\n    var extra = 3"))
         self.assertEqual([p["decl"] for p in report["unpatchable"]], ["Thing.var extra"])

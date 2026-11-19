@@ -100,11 +100,23 @@ func kept(_ modifiers: DeclModifierListSyntax, _ names: Set<String> = replacemen
 }
 
 /// What an extension says about its members' isolation and availability, as it should open the patch's extension.
-func containerDecoration(of decl: Syntax) -> String {
-    guard let extension_ = decl.as(ExtensionDeclSyntax.self) else { return "" }
-    let attributes = extension_.attributes.trimmedDescription
-    let isolation = kept(extension_.modifiers, ["nonisolated"])
-    return [attributes, isolation].filter { !$0.isEmpty }.joined(separator: " ")
+///
+/// A member written in a type's own body is patched through an extension that has no attributes of its own, so it
+/// restates the type's `@available` (and its enclosing types'): an extension of a type that is only available on
+/// the newest OS doesn't compile without it. `outer` is what the enclosing declaration already restates.
+func containerDecoration(of decl: Syntax, inheriting outer: String = "") -> String {
+    if let extension_ = decl.as(ExtensionDeclSyntax.self) {
+        let attributes = extension_.attributes.trimmedDescription
+        let isolation = kept(extension_.modifiers, ["nonisolated"])
+        return [attributes, isolation].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    if let group = decl.asProtocol(DeclGroupSyntax.self) {
+        let availability = group.attributes.compactMap { $0.as(AttributeSyntax.self) }
+            .filter { $0.attributeName.trimmedDescription == "available" }
+            .map(\.trimmedDescription)
+        return ([outer] + availability).filter { !$0.isEmpty }.joined(separator: " ")
+    }
+    return outer
 }
 
 func decorations(_ attributes: AttributeListSyntax, _ modifiers: DeclModifierListSyntax) -> String {
@@ -311,7 +323,7 @@ func walk(items: [Syntax], path: String, container: String = "", into index: ino
             index.parents[id] = path
             // Each extension of a type is walked under the same path text, so a
             // method that moves between two extensions of one type is a new declaration.
-            walk(items: inner, path: qualified(name), container: containerDecoration(of: item), into: &index)
+            walk(items: inner, path: qualified(name), container: containerDecoration(of: item, inheriting: container), into: &index)
             continue
         }
         if item.is(ImportDeclSyntax.self) { continue }
