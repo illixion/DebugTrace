@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "DebugTrace",
+    defaultLocalization: "en",
     // Deliberately lower than RAVESDK's iOS 26 floor: web-yt-dlp's player and
     // RegentChat target iOS 18 and are meant to adopt this too. That floor is
     // the reason this is its own package rather than a RAVESDK target (see
