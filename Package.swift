@@ -9,7 +9,7 @@ let package = Package(
     // the reason this is its own package rather than a RAVESDK target (see
     // CLAUDE.md). macOS is declared so `swift test` has a host, and because
     // Longwave's and Oneiros's Mac targets link it. watchOS is not declared.
-    platforms: [.iOS(.v17), .tvOS(.v17), .visionOS(.v1), .macOS(.v14)],
+    platforms: [.iOS(.v17), .tvOS(.v17), .visionOS(.v1), .macOS(.v14), .watchOS(.v10)],
     products: [
         // The logging facility alone: `DebugLogger`, the sink protocol and hub,
         // and the built-in sinks. No dependencies, Foundation and os only, and
