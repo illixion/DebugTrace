@@ -142,16 +142,15 @@ text and locations are personal.
   in the launch environment (`SIMCTL_CHILD_DEBUGTRACE_SIMULATOR_APPROVE=ask xcrun simctl launch …`)
   brings the prompts back, to try the approval window itself. It never applies on a device or a Mac. An
   app needs no flag or `approval: .allowAll` of its own for this.
-- **A Debug build doesn't ask.** An app compiled in the Debug configuration (`build-and-sign --debug`,
-  or Xcode's Run) grants debug access, code changes and screen capture without a prompt, on any device,
-  so an agent can test it with nobody there to tap Allow. Each patch and capture is logged ("allowed a
-  screen capture without asking (Debug build)"), access once per launch. Only for a caller that proved
-  who it is: the build's token (so in practice a build from build-and-sign, which embeds its
-  credential), an enrolled transport credential, or the Mac's uid-checked local socket. A tokenless
-  Debug build (run from Xcode without build-and-sign) is open to anyone who finds its port, so it keeps
-  asking. It applies to the default `.ask` mode only; an app's `.custom` handler still decides.
-  `DEBUGTRACE_APPROVE=ask` in the launch environment brings the prompts back. Release builds, which is
-  build-and-sign's default dev build, always ask.
+- **A macOS app doesn't ask**, in any build configuration. A Mac app grants debug access, code changes
+  and screen capture without a prompt, so an agent can test it with nobody there to tap Allow. Each patch
+  and capture is logged ("allowed a screen capture without asking (macOS)"), access once per launch. Only
+  for a caller that proved who it is: the build's token, an enrolled transport credential, or the Mac's
+  uid-checked local socket; a tokenless server keeps asking. It applies to the default `.ask` mode only;
+  an app's `.custom` handler still decides. `DEBUGTRACE_APPROVE=ask` in the launch environment brings the
+  prompts back. **A device always asks, Debug or Release**: the prompt is the wearer's only say.
+  (Until 2026-11-28 a Debug build skipped the prompts on any device; a Debug build left on a headset
+  that way ran decode loops at a third of real time, unnoticed. The configuration no longer matters.)
 - **Loopback is not exempt:** on iOS, other apps on the same device can reach 127.0.0.1.
 - **Browsers are refused.** Any non-GET request carrying `Origin` gets a 403, so a web page
   can't POST commands through the user's browser. No CORS headers are sent. The old server

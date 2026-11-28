@@ -1111,7 +1111,7 @@ public final class DebugTraceServer {
     /// screen capture alike. A request from another machine (a simulator app listens on the Mac's
     /// network interfaces too) still asks, which in practice means it is refused.
     /// `DEBUGTRACE_SIMULATOR_APPROVE=ask` in the launch environment (`SIMCTL_CHILD_` from the shell)
-    /// brings the prompts back, to try the approval window itself. Never true on a device or a Mac.
+    /// brings the prompts back, to try the approval window itself. Never true on a device; a Mac has its own rule (`macOSAutoApproves`).
     nonisolated static func simulatorAutoApproves(environment: String?, fromLoopback: Bool, simulator: Bool) -> Bool {
         simulator && fromLoopback && environment != "ask"
     }
@@ -1124,26 +1124,18 @@ public final class DebugTraceServer {
         #endif
     }
 
-    /// A build compiled in the Debug configuration (`build-and-sign --debug`, or Xcode's Run)
-    /// doesn't ask either, on any device, so an agent can test it with nobody there to tap
-    /// Allow: debug access, code changes and screen capture are all granted, and each grant is
-    /// logged. Only for a caller that proved who it is: this build's token (the key ledger on
-    /// the Mac that built it), an enrolled transport credential, or the Mac's own uid-checked
-    /// local socket. A Debug build with no token (run from Xcode without build-and-sign's
-    /// credential) is open to anyone who finds its port, so it keeps asking.
+    /// A macOS app doesn't ask either, in any build configuration: the app runs on the developer's
+    /// own Mac, so an agent can test it with nobody there to tap Allow. Debug access, code changes
+    /// and screen capture are all granted, and each grant is logged. Only for a caller that proved
+    /// who it is: this build's token (the key ledger on the Mac that built it), an enrolled
+    /// transport credential, or the Mac's own uid-checked local socket. A server with no token is
+    /// open to anyone who finds its port, so it keeps asking.
     /// `DEBUGTRACE_APPROVE=ask` in the launch environment brings the prompts back. Applies to the
     /// default `.ask` mode only: an app's `.custom` handler (its own access setting) still decides.
-    /// Release builds, including build-and-sign's default dev build, always ask.
-    nonisolated static func debugBuildAutoApproves(environment: String?, debugBuild: Bool, authenticated: Bool) -> Bool {
-        debugBuild && authenticated && environment != "ask"
-    }
-
-    private nonisolated static var isDebugBuild: Bool {
-        #if DEBUG
-        true
-        #else
-        false
-        #endif
+    /// Never true on a device, whether the build is Debug or Release: there the prompt is the
+    /// wearer's or holder's only say over what an agent sees and runs.
+    nonisolated static func macOSAutoApproves(environment: String?, macOS: Bool, authenticated: Bool) -> Bool {
+        macOS && authenticated && environment != "ask"
     }
 
     /// Nil when the person at the device has allowed this client (for this launch, or for
@@ -1158,13 +1150,13 @@ public final class DebugTraceServer {
         // Reached only once the request passed `authenticate`, so on a server with a token it holds it.
         let authenticated = token != nil || request.client != nil || request.fromLocalSocket
         if case .ask = configuration.approval,
-           Self.debugBuildAutoApproves(environment: environment["DEBUGTRACE_APPROVE"], debugBuild: Self.isDebugBuild,
-                                       authenticated: authenticated) {
+           Self.macOSAutoApproves(environment: environment["DEBUGTRACE_APPROVE"], macOS: Self.isMacOS,
+                                  authenticated: authenticated) {
             // Every patch and capture is logged; access, which every request needs, once per launch.
             if purpose != .access || !loggedAutomaticAccess {
                 if purpose == .access { loggedAutomaticAccess = true }
                 let what = switch purpose { case .access: "debug access"; case .codePatching: "a code change"; case .screenCapture: "a screen capture" }
-                log.notice("DebugTraceServer: allowed \(what, privacy: .public) without asking (Debug build)")
+                log.notice("DebugTraceServer: allowed \(what, privacy: .public) without asking (macOS)")
             }
             return nil
         }
