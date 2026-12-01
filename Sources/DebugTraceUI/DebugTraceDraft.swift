@@ -33,12 +33,16 @@ final class DebugTraceDraft {
 
     let surface: DebugSurface
     @ObservationIgnored private let options: DebugTraceCaptureOptions
+    @ObservationIgnored private let initialCrashID: String?
     @ObservationIgnored private var gathered: DebugTraceStage?
 
-    init(surface: DebugSurface, options: DebugTraceCaptureOptions) {
+    init(surface: DebugSurface, options: DebugTraceCaptureOptions, initialCrashID: String? = nil) {
         self.surface = surface
         self.options = options
-        self.included = options.categories
+        self.initialCrashID = initialCrashID
+        var categories = options.categories
+        if initialCrashID != nil { categories.insert(.crashReports) }
+        self.included = categories
     }
 
     var hasNote: Bool { !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -50,6 +54,15 @@ final class DebugTraceDraft {
         everything.categories = Set(DebugTraceCategory.allCases)
         do {
             gathered = try await DebugTrace.stage(note: nil, surface: surface, options: everything)
+            if let initialCrashID {
+                let prefix = "crashes/\(initialCrashID)."
+                let others = files(in: .crashReports)
+                    .map(\.path)
+                    .filter { !$0.hasPrefix(prefix) }
+                for path in others where !removedPaths.contains(path) {
+                    removedPaths.append(path)
+                }
+            }
             rebuild()
             phase = .ready
         } catch {
@@ -64,7 +77,67 @@ final class DebugTraceDraft {
     }
 
     func setIncluded(_ category: DebugTraceCategory, _ on: Bool) {
-        if on { included.insert(category) } else { included.remove(category) }
+        if on {
+            included.insert(category)
+            if category == .crashReports, includedCrashIDs.isEmpty {
+                let crashPaths = Set(files(in: .crashReports).map(\.path))
+                removedPaths.removeAll { crashPaths.contains($0) }
+            }
+        } else {
+            included.remove(category)
+        }
+        rebuild()
+    }
+
+    var includedCrashIDs: [String] {
+        guard let stage else { return [] }
+        var seen = Set<String>()
+        var ids: [String] = []
+        for file in stage.files where file.path.hasPrefix("crashes/") && file.path.hasSuffix(".json") {
+            let id = String(file.path.dropFirst("crashes/".count).dropLast(".json".count))
+            if seen.insert(id).inserted { ids.append(id) }
+        }
+        return ids
+    }
+
+    func isCrashIncluded(_ id: String) -> Bool {
+        guard included.contains(.crashReports) else { return false }
+        let jsonPath = "crashes/\(id).json"
+        return stage?.file(jsonPath) != nil
+    }
+
+    func setCrashIncluded(_ id: String, _ on: Bool) {
+        let jsonPath = "crashes/\(id).json"
+        let crumbsPath = "crashes/\(id).breadcrumbs.jsonl"
+        let prefix = "crashes/\(id)."
+        let crashPaths = files(in: .crashReports).map(\.path)
+        if on {
+            if !included.contains(.crashReports) {
+                for path in crashPaths where !path.hasPrefix(prefix) && !removedPaths.contains(path) {
+                    removedPaths.append(path)
+                }
+                included.insert(.crashReports)
+            }
+            removedPaths.removeAll { $0 == jsonPath || $0 == crumbsPath }
+        } else {
+            for path in [jsonPath, crumbsPath] where crashPaths.contains(path) && !removedPaths.contains(path) {
+                removedPaths.append(path)
+            }
+        }
+        rebuild()
+        if !on, includedCrashIDs.isEmpty {
+            included.remove(.crashReports)
+            rebuild()
+        }
+    }
+
+    func removeCrashFiles(_ id: String) {
+        let paths: Set<String> = ["crashes/\(id).json", "crashes/\(id).breadcrumbs.jsonl"]
+        removedPaths.removeAll { paths.contains($0) }
+        if var stageGathered = gathered {
+            for path in paths { stageGathered.remove(path) }
+            gathered = stageGathered
+        }
         rebuild()
     }
 

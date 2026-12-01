@@ -1,5 +1,10 @@
 import DebugTrace
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS) || os(visionOS)
+import UIKit
+#endif
 
 /// What an app's "Report a Problem" needs to know: who can read an encrypted
 /// report, and where the person files it.
@@ -56,10 +61,16 @@ public struct DebugTraceReportView: View {
     @State private var prepared: Prepared?
     @State private var failure: String?
     @State private var confirmingDiscard = false
+    @State private var archivedCrashes: [DebugCrashReport] = []
+    @State private var crashStatuses: [String: DebugCrashReportRecord] = [:]
+    @State private var reportHistory: [DebugTraceReportRecord] = []
+    @State private var copiedReferenceID: String?
 
-    public init(configuration: DebugTraceReportConfiguration, surface: DebugSurface = .shared) {
+    public init(configuration: DebugTraceReportConfiguration, surface: DebugSurface = .shared,
+                initialCrashID: String? = nil) {
         self.configuration = configuration
-        _draft = State(initialValue: DebugTraceDraft(surface: surface, options: .report))
+        _draft = State(initialValue: DebugTraceDraft(surface: surface, options: .report,
+                                                     initialCrashID: initialCrashID))
         _format = State(initialValue: configuration.recipient == nil ? .plain : .encrypted)
     }
 
@@ -98,7 +109,14 @@ public struct DebugTraceReportView: View {
         } message: {
             Text("Your note hasn't been saved anywhere.")
         }
-        .task { await draft.capture() }
+        .task {
+            reloadArchive()
+            await draft.capture()
+            reloadArchive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DebugCrashReports.didChangeNotification)) { _ in
+            reloadArchive()
+        }
         .onDisappear { DebugTracePreviewFiles.removeAll() }
     }
 
@@ -133,6 +151,10 @@ public struct DebugTraceReportView: View {
             Section { Text(failure).foregroundStyle(.red) }
         }
 
+        if !archivedCrashes.isEmpty {
+            previousCrashesSection
+        }
+
         if let stage = draft.stage {
             Section {
                 DebugTraceCategoryToggles(draft: draft)
@@ -145,6 +167,102 @@ public struct DebugTraceReportView: View {
             DebugTraceDraftContents(draft: draft, stage: stage) { EmptyView() }
 
             formatSection
+        }
+
+        if !reportHistory.isEmpty {
+            recentReportsSection
+        }
+    }
+
+    @ViewBuilder
+    private var previousCrashesSection: some View {
+        Section {
+            ForEach(archivedCrashes) { report in
+                let summary = DebugCrashSummary(report.data)
+                let included = draft.isCrashIncluded(report.id)
+                let status = crashStatuses[report.id]
+                NavigationLink {
+                    DebugTraceArchivedCrashView(
+                        report: report,
+                        summary: summary,
+                        status: status,
+                        included: Binding(
+                            get: { draft.isCrashIncluded(report.id) },
+                            set: { draft.setCrashIncluded(report.id, $0) }),
+                        onDelete: { deleteArchivedCrash(report.id) })
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(Self.crashTitle(report, summary: summary))
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if included {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.tint)
+                            }
+                        }
+                        Text(Self.crashSubtitle(report, summary: summary, status: status, included: included))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                #if !os(tvOS)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) {
+                        deleteArchivedCrash(report.id)
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+                #endif
+            }
+        } header: {
+            Text("Previous Crashes")
+        } footer: {
+            Text("Crashes from the last 7 days stay here so you can review and send them whenever you have time.")
+        }
+    }
+
+    @ViewBuilder
+    private var recentReportsSection: some View {
+        Section {
+            ForEach(reportHistory) { entry in
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(entry.referenceId)
+                                .font(.system(.body, design: .monospaced))
+                            Text("·")
+                                .foregroundStyle(.secondary)
+                            Text(Self.reportStatusText(entry))
+                                .font(.subheadline)
+                                .foregroundStyle(entry.status == "failed" || entry.status == "rejected" ? .red : .secondary)
+                        }
+                        Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let error = entry.error, !error.isEmpty {
+                            Text(error)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    Spacer()
+                    #if !os(tvOS)
+                    Button {
+                        copyReference(entry.referenceId, id: entry.id)
+                    } label: {
+                        Image(systemName: copiedReferenceID == entry.id ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Copy reference ID")
+                    #endif
+                }
+            }
+        } header: {
+            Text("Recent Reports")
+        } footer: {
+            Text("Reference IDs match what the developer sees once your report is opened.")
         }
     }
 
@@ -179,9 +297,12 @@ public struct DebugTraceReportView: View {
 
     @ViewBuilder
     private func handOver(_ prepared: Prepared) -> some View {
+        let reference = String(prepared.traceID.prefix(8))
         #if os(tvOS)
         Section {
             Label("The report is sealed", systemImage: "checkmark.circle").foregroundStyle(.green)
+            LabeledContent("Reference ID", value: reference)
+                .font(.body.monospaced())
         } footer: {
             Text("Apple TV has no share sheet. Fetch the report from a computer that has debug access to this app: /_traces/\(prepared.traceID).zip (the trace tool does this). It stays available until the app quits.")
         }
@@ -201,6 +322,19 @@ public struct DebugTraceReportView: View {
                 Label("Save or Share the Report…", systemImage: "square.and.arrow.up")
             }
             LabeledContent(prepared.url.lastPathComponent, value: debugTraceSize(prepared.bytes))
+            HStack {
+                LabeledContent("Reference ID") {
+                    Text(reference)
+                        .font(.system(.body, design: .monospaced))
+                }
+                Button {
+                    copyReference(reference, id: prepared.traceID)
+                } label: {
+                    Image(systemName: copiedReferenceID == prepared.traceID ? "checkmark" : "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help("Copy reference ID")
+            }
         } header: {
             Text("1. Save the file")
         } footer: {
@@ -218,7 +352,7 @@ public struct DebugTraceReportView: View {
             } header: {
                 Text("2. File the issue")
             } footer: {
-                Text("Attach the file you just saved to the issue, then submit it. Nothing has been sent: the report leaves this device only when you share it.")
+                Text("Attach the file you just saved to the issue, then submit it. Quote reference \(reference) so the developer can match it. Nothing has been sent: the report leaves this device only when you share it.")
             }
         } else {
             Section {} footer: {
@@ -233,6 +367,23 @@ public struct DebugTraceReportView: View {
 
     // MARK: Actions
 
+    private func reloadArchive() {
+        archivedCrashes = DebugCrashReports.shared.archived()
+        crashStatuses = DebugCrashReports.shared.statuses()
+        reportHistory = DebugCrashReports.shared.reportHistory()
+    }
+
+    private func deleteArchivedCrash(_ id: String) {
+        draft.removeCrashFiles(id)
+        DebugCrashReports.shared.delete(id)
+        reloadArchive()
+    }
+
+    private func copyReference(_ text: String, id: String) {
+        copyTextToClipboard(text)
+        copiedReferenceID = id
+    }
+
     private func cancel() {
         if draft.hasNote {
             confirmingDiscard = true
@@ -245,21 +396,188 @@ public struct DebugTraceReportView: View {
     private func prepare() {
         failure = nil
         do {
+            let includedCrashes = draft.includedCrashIDs
             let archive = try draft.seal()
             #if !os(tvOS)
             if format == .encrypted, let recipient = configuration.recipient {
                 // Wrapped in a zip: GitHub won't take a .trace file on an issue.
                 let url = try DebugTrace.encryptedAttachment(archive, to: recipient)
                 let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? archive.bytes
+                recordPrepared(archive: archive, crashIds: includedCrashes, encrypted: true, filename: url.lastPathComponent)
                 prepared = Prepared(traceID: archive.id, url: url, bytes: bytes, encrypted: true)
                 return
             }
             #endif
+            recordPrepared(archive: archive, crashIds: includedCrashes, encrypted: false, filename: archive.filename)
             prepared = Prepared(traceID: archive.id, url: archive.url, bytes: archive.bytes, encrypted: false)
         } catch {
             failure = "Couldn't make the report: \(error.localizedDescription)"
         }
     }
+
+    private func recordPrepared(archive: DebugTraceArchive, crashIds: [String], encrypted: Bool, filename: String) {
+        DebugCrashReports.shared.recordReport(DebugTraceReportRecord(
+            id: archive.id,
+            createdAt: Date(),
+            kind: "report",
+            status: "prepared",
+            crashIds: crashIds,
+            encrypted: encrypted,
+            filename: filename,
+            error: nil))
+        if !crashIds.isEmpty {
+            DebugCrashReports.shared.markShared(crashIds, traceId: archive.id)
+        }
+        reloadArchive()
+    }
+
+    static func crashTitle(_ report: DebugCrashReport, summary: DebugCrashSummary?) -> String {
+        let diag = summary?.diagnostics.first
+        let kind = diag?.kind ?? (report.kinds.first?.capitalized ?? "Crash")
+        if let signalFact = diag?.facts.first {
+            return "\(kind) — \(signalFact)"
+        }
+        return kind
+    }
+
+    static func crashSubtitle(
+        _ report: DebugCrashReport,
+        summary: DebugCrashSummary?,
+        status: DebugCrashReportRecord?,
+        included: Bool
+    ) -> String {
+        var parts = [report.receivedAt.formatted(date: .abbreviated, time: .shortened)]
+        if let diag = summary?.diagnostics.first, let build = diag.build {
+            parts.append(diag.version.map { "\($0) (\(build))" } ?? build)
+        }
+        if included {
+            parts.append("Included in this report")
+        } else if let status {
+            switch status.state {
+            case .shared:
+                parts.append(status.referenceId.map { "Shared · ref \($0)" } ?? "Shared")
+            case .uploaded:
+                parts.append(status.referenceId.map { "Uploaded · ref \($0)" } ?? "Uploaded")
+            case .uploading:
+                parts.append("Uploading…")
+            case .failed:
+                parts.append("Upload failed")
+            case .rejected:
+                parts.append("Refused")
+            case .pending:
+                parts.append("Not sent")
+            }
+        } else {
+            parts.append("Not sent")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func reportStatusText(_ record: DebugTraceReportRecord) -> String {
+        switch record.status {
+        case "prepared": return record.encrypted == true ? "Encrypted zip" : "Shared"
+        case "uploaded": return "Uploaded"
+        case "uploading": return "Uploading…"
+        case "failed": return "Failed"
+        case "rejected": return "Refused"
+        default: return record.status
+        }
+    }
+}
+
+private struct DebugTraceArchivedCrashView: View {
+    let report: DebugCrashReport
+    let summary: DebugCrashSummary?
+    let status: DebugCrashReportRecord?
+    @Binding var included: Bool
+    let onDelete: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+
+    private var file: DebugTraceStagedFile {
+        DebugTraceStagedFile(
+            path: "crashes/\(report.id).json",
+            data: report.data,
+            category: .crashReports,
+            summary: "Crash report")
+    }
+
+    var body: some View {
+        Group {
+            if let summary {
+                DebugTraceCrashReportView(file: file, summary: summary) {
+                    actionsSection
+                }
+            } else {
+                List {
+                    actionsSection
+                    NavigationLink("Raw Report") {
+                        DebugTraceTextView(file: file)
+                            .navigationTitle(file.name)
+                    }
+                }
+            }
+        }
+        .navigationTitle(DebugTraceReportView.crashTitle(report, summary: summary))
+        #if os(iOS) || os(visionOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+    }
+
+    @ViewBuilder
+    private var actionsSection: some View {
+        Section {
+            Toggle("Include in This Report", isOn: $included)
+            if let ref = status?.referenceId {
+                HStack {
+                    LabeledContent("Reference ID") {
+                        Text(ref)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                    #if !os(tvOS)
+                    Button {
+                        copyTextToClipboard(ref)
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    #endif
+                }
+            }
+            if let crumbs = report.breadcrumbsData, !crumbs.isEmpty {
+                let crumbsFile = DebugTraceStagedFile(
+                    path: "crashes/\(report.id).breadcrumbs.jsonl",
+                    data: crumbs,
+                    category: .crashReports,
+                    summary: "What the app was doing before this crash")
+                NavigationLink {
+                    DebugTraceTextView(file: crumbsFile)
+                        .navigationTitle("Before the Crash")
+                } label: {
+                    Label("Before the Crash", systemImage: "list.bullet.rectangle")
+                }
+            }
+            Button(role: .destructive) {
+                onDelete()
+                dismiss()
+            } label: {
+                Label("Delete Archived Crash", systemImage: "trash")
+            }
+        } footer: {
+            Text("Kept on this device for 7 days. Including this crash attaches its crash report\(report.breadcrumbsData != nil ? " and companion activity marks" : "").")
+        }
+    }
+}
+
+private func copyTextToClipboard(_ text: String) {
+    #if os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    #elseif os(iOS) || os(visionOS)
+    UIPasteboard.general.string = text
+    #endif
 }
 
 /// A button that opens `DebugTraceReportView` in a sheet, for a Settings screen.

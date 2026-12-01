@@ -36,6 +36,8 @@ public struct DebugTraceView: View {
     @State private var draft: DebugTraceDraft
     @State private var send: SendState = .none
     @State private var confirmingDiscard = false
+    @State private var diagnosticUploading = false
+    @State private var failedDiagnosticError: String?
 
     public init(surface: DebugSurface = .shared) {
         _draft = State(initialValue: DebugTraceDraft(surface: surface, options: .standard))
@@ -58,6 +60,7 @@ public struct DebugTraceView: View {
             }
 
             statusSection
+            diagnosticsUploadSection
 
             if let stage = draft.stage {
                 Section {
@@ -91,7 +94,13 @@ public struct DebugTraceView: View {
         } message: {
             Text("Your note hasn't been sent.")
         }
-        .task { await draft.capture() }
+        .task {
+            refreshDiagnosticsStatus()
+            await draft.capture()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DebugCrashReports.didChangeNotification)) { _ in
+            refreshDiagnosticsStatus()
+        }
         .onDisappear { DebugTracePreviewFiles.removeAll() }
     }
 
@@ -174,6 +183,41 @@ public struct DebugTraceView: View {
         case (.ready, .none):
             EmptyView()
         }
+    }
+
+    @ViewBuilder
+    private var diagnosticsUploadSection: some View {
+        if diagnosticUploading {
+            Section {
+                HStack {
+                    ProgressView()
+                    Text("Uploading crash report from an earlier run…")
+                }
+            } header: {
+                Text("Crash Report Upload")
+            }
+        } else if let failedDiagnosticError {
+            Section {
+                Text("Automatic crash report upload failed: \(failedDiagnosticError)")
+                    .foregroundStyle(.red)
+                if DebugTrace.canUpload {
+                    Button("Retry Upload") {
+                        Task { await DebugTrace.retryPendingDiagnostics() }
+                    }
+                }
+            } header: {
+                Text("Crash Report Upload")
+            }
+        }
+    }
+
+    private func refreshDiagnosticsStatus() {
+        let statuses = DebugCrashReports.shared.statuses()
+        diagnosticUploading = DebugTrace.isUploadingDiagnostics || statuses.values.contains { $0.state == .uploading }
+        let failed = statuses.values.filter { $0.state == .failed }
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .first
+        failedDiagnosticError = failed?.error
     }
 
     /// Sharing stays as the second way out, for a trace that should go

@@ -163,6 +163,11 @@ enum DebugTraceBuilder {
                 let kinds = report.kinds.isEmpty ? "report" : report.kinds.joined(separator: ", ")
                 add("crashes/\(report.id).json", redactor.redact(json).serialized(pretty: true), .crashReports,
                     "What the system reported about an earlier run: \(kinds)")
+                if let crumbs = report.breadcrumbsData, !crumbs.isEmpty {
+                    let redacted = redactor.redact(String(decoding: crumbs, as: UTF8.self))
+                    add("crashes/\(report.id).breadcrumbs.jsonl", Data(redacted.utf8), .crashReports,
+                        "What the app was doing before this crash")
+                }
             }
         }
 

@@ -279,35 +279,208 @@ public enum DebugTrace {
 
 extension DebugTrace {
     private static let diagnosticsUploading = OSAllocatedUnfairLock(initialState: false)
+    @MainActor private static var diagnosticsRetryTask: Task<Void, Never>?
+    private static let retryBackoffSeconds: [TimeInterval] = [15, 60, 300]
+
+    public static var isUploadingDiagnostics: Bool {
+        diagnosticsUploading.withLock { $0 }
+    }
+
+    @MainActor
+    public static func retryPendingDiagnostics() async {
+        diagnosticsRetryTask?.cancel()
+        diagnosticsRetryTask = nil
+        await uploadPendingDiagnostics()
+    }
+
+    static func incomingURL(from uploadURL: URL) -> URL? {
+        guard var components = URLComponents(url: uploadURL, resolvingAgainstBaseURL: false) else { return nil }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        components.path = path + "/incoming"
+        return components.url
+    }
+
+    static func makeIncomingRequest(
+        announcement: DebugTraceIncomingAnnouncement,
+        credential: DebugTraceCredential,
+        uploadURL: URL
+    ) throws -> URLRequest {
+        guard let url = incomingURL(from: uploadURL) else {
+            throw DebugError.invalidArgument("could not derive incoming URL from \(uploadURL.absoluteString)")
+        }
+        let body = try JSONValue(encoding: announcement).serialized()
+        let signature = try credential.sign(body)
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(credential.keyId, forHTTPHeaderField: "X-DebugTrace-Key-Id")
+        request.setValue(signature.base64EncodedString(), forHTTPHeaderField: "X-DebugTrace-Signature")
+        request.timeoutInterval = 10
+        request.httpBody = body
+        return request
+    }
+
+    private static func announceIncoming(
+        announcementId: String,
+        state: String,
+        pending: [DebugCrashReport],
+        kinds: [String],
+        traceId: String?,
+        error: String?,
+        attempt: Int
+    ) async {
+        guard let credential, let uploadURL = credential.uploadURL else { return }
+        let info = DebugAppInfo.current(privacy: configurationSnapshot.privacy)
+        let announcement = DebugTraceIncomingAnnouncement(
+            format: "debugtrace-incoming/1",
+            announcementId: announcementId,
+            createdAt: DebugTime.iso(Date()),
+            state: state,
+            keyId: credential.keyId,
+            app: .init(bundleId: info.app.bundleId, name: info.app.name, version: info.app.version,
+                       build: info.app.build, platform: info.app.platform),
+            device: .init(model: info.device.model, os: info.device.os),
+            diagnosticIds: pending.map(\.id),
+            kinds: kinds,
+            traceId: traceId,
+            error: error,
+            attempt: attempt)
+        do {
+            let request = try makeIncomingRequest(announcement: announcement, credential: credential, uploadURL: uploadURL)
+            let (_, response) = try await URLSession.shared.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if !(200..<300).contains(status) {
+                log.debug("incoming announcement \(state, privacy: .public) returned HTTP \(status, privacy: .public)")
+            }
+        } catch {
+            log.debug("incoming announcement \(state, privacy: .public) failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
 
     /// Sends the OS diagnostics not yet uploaded as one trace, which also
     /// carries the breadcrumbs of the run that ended. Does nothing without an
     /// upload destination. A refusal by the store is final (the same trace
-    /// would be refused again); a network failure retries at the next launch.
+    /// would be refused again); a transient failure notifies the store and
+    /// retries with backoff in this session and at the next launch.
     @MainActor
     public static func uploadPendingDiagnostics() async {
         guard canUpload,
               diagnosticsUploading.withLock({ busy in defer { busy = true }; return !busy }) else { return }
-        defer { diagnosticsUploading.withLock { $0 = false } }
+        diagnosticsRetryTask?.cancel()
+        diagnosticsRetryTask = nil
         let pending = DebugCrashReports.shared.reports(pendingOnly: true)
-        guard !pending.isEmpty else { return }
-        let kinds = Set(pending.flatMap(\.kinds)).sorted().joined(separator: ", ")
+        guard !pending.isEmpty else {
+            diagnosticsUploading.withLock { $0 = false }
+            return
+        }
+        let ids = pending.map(\.id)
+        let kindsArray = Array(Set(pending.flatMap(\.kinds))).sorted()
+        let kinds = kindsArray.joined(separator: ", ")
+        let attempt = (ids.compactMap { DebugCrashReports.shared.status(for: $0)?.attempts }.max() ?? 0) + 1
+        let announcementId = UUID().uuidString.lowercased()
+
+        DebugCrashReports.shared.markUploading(ids)
+        log.info("uploading \(pending.count, privacy: .public) pending OS diagnostic(s) (\(kinds, privacy: .public)), attempt \(attempt, privacy: .public)")
+        await announceIncoming(
+            announcementId: announcementId, state: "uploading", pending: pending,
+            kinds: kindsArray, traceId: nil, error: nil, attempt: attempt)
+
+        var capturedArchive: DebugTraceArchive?
+        var finished = false
+        defer {
+            if !finished { DebugCrashReports.shared.clearUploading(ids) }
+            diagnosticsUploading.withLock { $0 = false }
+        }
         do {
             // The log window is short: this launch's own log says nothing about
             // the run that ended. The lead-up is in the breadcrumbs.
             let archive = try await capture(
                 note: "Automatic report: \(pending.count) OS diagnostic(s) from an earlier run (\(kinds))",
                 logWindowSeconds: 60, diagnostics: pending)
+            capturedArchive = archive
             let result = try await upload(archive)
             if result.accepted {
-                DebugCrashReports.shared.markDone(pending.map(\.id), state: "uploaded")
+                finished = true
+                DebugCrashReports.shared.markDone(ids, state: "uploaded", traceId: archive.id)
+                DebugCrashReports.shared.recordReport(.init(
+                    id: archive.id, createdAt: Date(), kind: "automatic", status: "uploaded",
+                    crashIds: ids, encrypted: false, filename: archive.filename, error: nil))
             } else if (400..<500).contains(result.statusCode) {
-                DebugCrashReports.shared.markDone(pending.map(\.id), state: "rejected")
+                finished = true
+                let reason = result.reason ?? "HTTP \(result.statusCode)"
+                DebugCrashReports.shared.markDone(ids, state: "rejected", traceId: archive.id, reason: reason)
+                DebugCrashReports.shared.recordReport(.init(
+                    id: archive.id, createdAt: Date(), kind: "automatic", status: "rejected",
+                    crashIds: ids, encrypted: false, filename: archive.filename, error: reason))
+                await announceIncoming(
+                    announcementId: announcementId, state: "failed", pending: pending,
+                    kinds: kindsArray, traceId: archive.id,
+                    error: "refused (HTTP \(result.statusCode)): \(reason)", attempt: attempt)
+            } else {
+                let message = "HTTP \(result.statusCode)" + (result.reason.map { ": \($0)" } ?? "")
+                finished = true
+                handleTransientDiagnosticFailure(
+                    ids: ids, pending: pending, kinds: kindsArray, attempt: attempt,
+                    announcementId: announcementId, archive: archive, message: message)
+                await announceIncoming(
+                    announcementId: announcementId, state: "failed", pending: pending,
+                    kinds: kindsArray, traceId: archive.id, error: message, attempt: attempt)
             }
         } catch {
-            mark("_diagnostics.uploadFailed", "\(String(describing: error), privacy: .public)")
+            let message = error.localizedDescription
+            finished = true
+            handleTransientDiagnosticFailure(
+                ids: ids, pending: pending, kinds: kindsArray, attempt: attempt,
+                announcementId: announcementId, archive: capturedArchive, message: message)
+            await announceIncoming(
+                announcementId: announcementId, state: "failed", pending: pending,
+                kinds: kindsArray, traceId: capturedArchive?.id, error: message, attempt: attempt)
         }
     }
+
+    @MainActor
+    private static func handleTransientDiagnosticFailure(
+        ids: [String],
+        pending: [DebugCrashReport],
+        kinds: [String],
+        attempt: Int,
+        announcementId: String,
+        archive: DebugTraceArchive?,
+        message: String
+    ) {
+        let backoffIndex = attempt - 1
+        let delay: TimeInterval? = retryBackoffSeconds.indices.contains(backoffIndex) ? retryBackoffSeconds[backoffIndex] : nil
+        let nextRetryAt = delay.map { Date().addingTimeInterval($0) }
+        DebugCrashReports.shared.markFailed(ids, error: message, nextRetryAt: nextRetryAt)
+        DebugCrashReports.shared.recordReport(.init(
+            id: archive?.id ?? announcementId, createdAt: Date(), kind: "automatic", status: "failed",
+            crashIds: ids, encrypted: false, filename: archive?.filename, error: message))
+        mark("_diagnostics.uploadFailed", "\(message, privacy: .public)")
+        log.error("automatic diagnostic upload failed (attempt \(attempt, privacy: .public)): \(message, privacy: .public)")
+        if let delay {
+            diagnosticsRetryTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled else { return }
+                await DebugTrace.uploadPendingDiagnostics()
+            }
+        }
+    }
+}
+
+public struct DebugTraceIncomingAnnouncement: Codable, Sendable {
+    public let format: String
+    public let announcementId: String
+    public let createdAt: String
+    public let state: String
+    public let keyId: String
+    public let app: DebugTraceManifest.App
+    public let device: DebugTraceManifest.Device
+    public let diagnosticIds: [String]
+    public let kinds: [String]
+    public let traceId: String?
+    public let error: String?
+    public let attempt: Int
 }
 
 public struct DebugTraceUploadResult: Codable, Sendable {

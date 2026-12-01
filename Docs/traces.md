@@ -127,14 +127,27 @@ any other.
 **OS diagnostics (MetricKit)** (`DebugCrashReports`): `DebugTrace.configure` subscribes to MetricKit
 (`MetricManager` on 27+, `MXMetricManager` before; not on tvOS), which hands the app the crash,
 hang, CPU- and disk-write-exception diagnostics of an earlier run at its next launch. Each is kept
-in `Application Support/DebugTrace/Diagnostics/<id>.json` (newest 20, 14 days). Where the build has
-an upload URL, the launch that receives one captures a trace and uploads it with `note` "Automatic
-report: …"; the store's answer is final for a 4xx and a network failure retries at the next launch.
-Turn it off with `collectsDiagnostics: false`.
+in `Application Support/DebugTrace/Diagnostics/<id>.json` (newest 20, 14 days on disk; surfaced in
+the UI archive and report history for 7 days) alongside a `<id>.breadcrumbs.jsonl` snapshot taken
+when the report arrives. Where the build has an upload URL, the launch that receives one notifies
+the Store before uploading via `POST /api/traces/incoming` (a signed `debugtrace-incoming/1` JSON
+announcement authenticated with `X-DebugTrace-Key-Id` and base64 Ed25519 `X-DebugTrace-Signature`
+over the exact body bytes), captures a trace and uploads it with `note` "Automatic report: …". A
+4xx refusal is final; a transient failure announces `state: "failed"` and retries with in-session
+backoff (`15 s`, `60 s`, `300 s`) as well as on the next launch. `_diagnostics` (query) and
+`_uploadDiagnostics` (command) expose status and manual retry on the debug server. Turn collection
+off with `collectsDiagnostics: false`.
+
+- For public releases with no upload URL, `DebugTraceReportView` includes a **Previous Crashes**
+  section (7-day archive, reviewable and attachable anytime) and a **Recent Reports** section with
+  8-character Reference IDs matching the Store's trace IDs. Apps can also opt into a relaunch alert
+  by attaching `.debugCrashReportPrompt(configuration:)` (`DebugTraceUI`), which opens the report
+  sheet for that crash or lets the user defer it to **Previous Crashes**.
 
 - A hand-made trace carries the last week's reports as context too.
-- Files are `crashes/<id>.json`: `{id, receivedAt, source, kinds, report}`, `report` being
-  MetricKit's own JSON. On 27+ (`source: MetricManager`) that is `{crashDiagnostic | hangDiagnostic
+- Files are `crashes/<id>.json` (`{id, receivedAt, source, kinds, report}`) and optional
+  companion `crashes/<id>.breadcrumbs.jsonl` snapshots. On 27+ (`source: MetricManager`) `report`
+  is `{crashDiagnostic | hangDiagnostic
   | …, environment, timeRange, version}`; the crashed build is `environment.applicationBuildVersion`,
   which can differ from the trace's `app.build` (the build that reported it). Before 27
   (`source: MXMetricManager`) it is the `MXDiagnosticPayload`: `{crashDiagnostics: [{callStackTree,

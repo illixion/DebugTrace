@@ -85,7 +85,7 @@ public struct DebugTraceStagedFile: Sendable, Identifiable, Equatable {
 
     /// Whether the preview opens at the file's end: logs and breadcrumbs
     /// grow downwards, so what happened last is what the reader wants first.
-    public var opensAtEnd: Bool { category == .logs || category == .breadcrumbs }
+    public var opensAtEnd: Bool { category == .logs || category == .breadcrumbs || path.hasSuffix(".breadcrumbs.jsonl") }
 
     /// A `crashes/<id>.json` report, which the preview shows as a summary
     /// (`DebugCrashSummary`) before the raw JSON.

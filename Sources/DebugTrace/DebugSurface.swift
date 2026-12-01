@@ -478,6 +478,67 @@ public final class DebugSurface {
                                    signed: archive.signed, download: "/_traces/\(archive.id).zip",
                                    files: archive.manifest.files, upload: upload)
         })
+
+        register(.query(
+            "_diagnostics",
+            "OS crash, hang and resource-exception diagnostics kept on this device (last 7 days), whether an automatic upload is in flight, and recent report history.",
+            trace: .never
+        ) { _ in
+            Self.diagnosticsReply()
+        })
+
+        register(.command(
+            "_uploadDiagnostics",
+            "Upload any pending or previously failed OS diagnostics to the Store now.",
+            timeout: .seconds(90)
+        ) { _ in
+            guard DebugTrace.canUpload else {
+                throw DebugError.unavailable("this build has no upload URL",
+                                             hint: "dev builds from build-and-sign embed one; share a report from Settings instead")
+            }
+            await DebugTrace.retryPendingDiagnostics()
+            return Self.diagnosticsReply()
+        })
+    }
+
+    private static func diagnosticsReply() -> DebugDiagnosticsReply {
+        let store = DebugCrashReports.shared
+        let statuses = store.statuses()
+        let archived = store.archived()
+        let reports = archived.map { report -> DebugDiagnosticsReply.Report in
+            let rec = statuses[report.id]
+            return DebugDiagnosticsReply.Report(
+                id: report.id,
+                receivedAt: DebugTime.iso(report.receivedAt),
+                kinds: report.kinds,
+                hasBreadcrumbs: report.breadcrumbsData != nil,
+                state: (rec?.state ?? .pending).rawValue,
+                traceId: rec?.traceId,
+                referenceId: rec?.referenceId,
+                attempts: rec?.attempts ?? 0,
+                error: rec?.error,
+                reason: rec?.reason,
+                nextRetryAt: rec?.nextRetryAt.map(DebugTime.iso),
+                promptedAt: rec?.promptedAt.map(DebugTime.iso))
+        }
+        let history = store.reportHistory().map { entry in
+            DebugDiagnosticsReply.HistoryEntry(
+                id: entry.id,
+                referenceId: entry.referenceId,
+                createdAt: DebugTime.iso(entry.createdAt),
+                kind: entry.kind,
+                status: entry.status,
+                crashIds: entry.crashIds,
+                encrypted: entry.encrypted,
+                filename: entry.filename,
+                error: entry.error)
+        }
+        return DebugDiagnosticsReply(
+            uploading: DebugTrace.isUploadingDiagnostics,
+            canUpload: DebugTrace.canUpload,
+            pendingCount: store.reports(pendingOnly: true).count,
+            reports: reports,
+            history: history)
     }
 }
 
@@ -514,4 +575,39 @@ struct DebugTraceReply: Encodable {
     let download: String
     let files: [DebugTraceFile]
     let upload: DebugTraceUploadResult?
+}
+
+struct DebugDiagnosticsReply: Encodable {
+    struct Report: Encodable {
+        let id: String
+        let receivedAt: String
+        let kinds: [String]
+        let hasBreadcrumbs: Bool
+        let state: String
+        let traceId: String?
+        let referenceId: String?
+        let attempts: Int
+        let error: String?
+        let reason: String?
+        let nextRetryAt: String?
+        let promptedAt: String?
+    }
+
+    struct HistoryEntry: Encodable {
+        let id: String
+        let referenceId: String
+        let createdAt: String
+        let kind: String
+        let status: String
+        let crashIds: [String]
+        let encrypted: Bool?
+        let filename: String?
+        let error: String?
+    }
+
+    let uploading: Bool
+    let canUpload: Bool
+    let pendingCount: Int
+    let reports: [Report]
+    let history: [HistoryEntry]
 }

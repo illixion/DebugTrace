@@ -169,12 +169,26 @@ struct DebugTraceLineRow: View {
 
 /// A crash report as a person can read it: what happened, when, in which
 /// build, and where, with the raw JSON one tap away.
-struct DebugTraceCrashReportView: View {
+struct DebugTraceCrashReportView<Header: View>: View {
     let file: DebugTraceStagedFile
     let summary: DebugCrashSummary
+    @ViewBuilder let header: () -> Header
+
+    init(file: DebugTraceStagedFile, summary: DebugCrashSummary, @ViewBuilder header: @escaping () -> Header) {
+        self.file = file
+        self.summary = summary
+        self.header = header
+    }
+
+    init(file: DebugTraceStagedFile, summary: DebugCrashSummary) where Header == EmptyView {
+        self.file = file
+        self.summary = summary
+        self.header = { EmptyView() }
+    }
 
     var body: some View {
         List {
+            header()
             ForEach(summary.diagnostics) { diagnostic in
                 Section {
                     ForEach(diagnostic.facts, id: \.self) { Text($0).debugTraceReadableRow() }
