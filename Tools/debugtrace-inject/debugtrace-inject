@@ -156,13 +156,27 @@ def command_capture(options):
     out = options.out
     os.makedirs(out, exist_ok=True)
     state_path = os.path.join(out, "modules.json")
-    try:
-        with open(state_path) as handle:
-            state = json.load(handle)
-    except (OSError, ValueError):
-        state = {"modules": {}}
+    def read_state(path):
+        try:
+            with open(path) as handle:
+                return json.load(handle)
+        except (OSError, ValueError):
+            return None
+    state = read_state(state_path) or {"modules": {}}
+    # The recorded arguments are for one platform's build. An incremental build
+    # keeps them for modules it found up to date, so a build for another
+    # platform (the same app on a Vision Pro and an Apple TV) must not inherit
+    # them: its runtime would be compiled for the wrong OS (a visionOS
+    # DebugTraceInject.dylib in a tvOS app: "incompatible platform"). Each
+    # platform's products folder keeps its own record beside modules.json.
+    def platform_key(products):
+        return "modules-" + re.sub(r"[^A-Za-z0-9._-]", "_", os.path.basename(os.path.normpath(products or ""))) + ".json"
+    if state.get("products") and state["products"] != options.products:
+        with open(os.path.join(out, platform_key(state["products"])), "w") as handle:
+            json.dump(state, handle)
+        state = read_state(os.path.join(out, platform_key(options.products))) or {"modules": {}}
     # An incremental build that found a module up to date prints no command for it:
-    # keep what an earlier build recorded.
+    # keep what an earlier build of this platform recorded.
     for module, args, cwd, files in commands:
         state["modules"][module] = {"args": args, "cwd": cwd, "files": files}
     if not state["modules"]:

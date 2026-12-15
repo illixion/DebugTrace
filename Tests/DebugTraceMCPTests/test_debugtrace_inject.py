@@ -819,3 +819,37 @@ class RewriterIfConfigTests(unittest.TestCase):
     def test_without_a_configuration_a_changed_if_is_refused(self):
         report, _ = self.run_rewriter(IFCONFIG_OLD.replace('"vision"', '"vision 2"'), config=False)
         self.assertTrue(report["unpatchable"])
+
+
+class CapturePerPlatform(unittest.TestCase):
+    """The recorded compile arguments belong to one platform's build: an incremental build for another
+    platform must not inherit them (a visionOS patch runtime was once compiled into a tvOS app)."""
+
+    def capture(self, out, products, commands):
+        import argparse
+        saved = inject.compile_commands
+        inject.compile_commands = lambda text: commands
+        log = os.path.join(out, "build.log")
+        with open(log, "w") as handle:
+            handle.write("")
+        try:
+            inject.command_capture(argparse.Namespace(log=log, out=out, products=products, root=out, app_module="App",
+                                                      backend="dynamic", scope="app", optimization_records=None))
+        finally:
+            inject.compile_commands = saved
+        with open(os.path.join(out, "modules.json")) as handle:
+            return json.load(handle)
+
+    def test_a_build_for_another_platform_starts_from_its_own_record(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, out, True)
+        vision = self.capture(out, "/P/Debug-xros", [("App", ["-target", "arm64-apple-xros26.0"], None, []),
+                                                     ("Pkg", ["-target", "arm64-apple-xros26.0"], None, [])])
+        self.assertEqual(set(vision["modules"]), {"App", "Pkg"})
+        # An incremental tvOS build recompiled only the app module: Pkg must not come from the visionOS record.
+        tv = self.capture(out, "/P/Debug-appletvos", [("App", ["-target", "arm64-apple-tvos26.2"], None, [])])
+        self.assertEqual(set(tv["modules"]), {"App"})
+        self.assertIn("tvos", tv["modules"]["App"]["args"][1])
+        # Back on visionOS, its own record returns with Pkg.
+        again = self.capture(out, "/P/Debug-xros", [("App", ["-target", "arm64-apple-xros26.0"], None, [])])
+        self.assertEqual(set(again["modules"]), {"App", "Pkg"})
