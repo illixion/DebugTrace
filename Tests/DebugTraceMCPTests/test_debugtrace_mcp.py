@@ -463,6 +463,18 @@ class ResolveAcrossDevices(unittest.TestCase):
         self.assertEqual(mcp.resolve("com.illixion.spatialstash@ixphone")["device"], "ixPhone")
         self.assertEqual(mcp.resolve("Hypnos@AVP")["device"], "AVP")
 
+    def test_the_internal_project_name_finds_an_app_listed_under_its_display_name(self):
+        """Hypnos ships as Convolution: a launch record names the app by its display name and
+        carries the project folder, so `Hypnos@ATV` finds it, as does the display name or the
+        bundle id, each with or without the device."""
+        launched = {"appName": "Convolution", "bundleId": "com.illixion.spatialstash", "device": "ATV",
+                    "projectRoot": "/Users/someone/Projects/Hypnos"}
+        mcp.live_sessions = lambda: [dict(launched), {"appName": "Longwave", "bundleId": "pro.longwave.ios", "device": "ixPhone"}]
+        for name in ("Hypnos@ATV", "hypnos@atv", "Convolution@ATV", "com.illixion.spatialstash@ATV", "hypnos", "Hypnos", "spatialstash"):
+            self.assertEqual(mcp.resolve(name)["device"], "ATV", name)
+        with self.assertRaises(mcp.ToolError):
+            mcp.resolve("Hypnos@ixPhone")
+
     def test_unknown_device_lists_the_known_ones(self):
         with self.assertRaises(mcp.ToolError) as caught:
             mcp.resolve("xrTimer@ATV")

@@ -430,7 +430,7 @@ def discovered_sessions(services=None):
             "bundleId": record.get("bundleId") or txt.get("bundleId"),
             "build": record.get("build") or txt.get("build"), "version": txt.get("version"),
             "keyId": record.get("keyId") or txt.get("keyId"),
-            "device": device, "startedAt": None, "source": "bonjour",
+            "device": device, "startedAt": None, "source": "bonjour", "projectName": project or None,
         }
         # Probed only for an app this Mac can attach to: nobody calls the others.
         session["url"] = (bonjour_url(service, device) if attach
@@ -734,6 +734,19 @@ def describe(session):
     return described
 
 
+def identities(session):
+    """Every lowercase name `app` may use for a session: its bundle id, the bundle id's last part,
+    its display name (the name on the home screen, which a product rename changes, such as
+    Convolution) and the name of the project folder it was built from (the internal name, such as
+    Hypnos). Bonjour reports an app by its executable's name and a launch record by its display
+    name, so one running app was `Hypnos` in one listing and `Convolution` in the next; any of
+    them finds it, and an `@device` suffix still picks the device."""
+    bundle = (session.get("bundleId") or "").lower()
+    project = os.path.basename((session.get("projectRoot") or session.get("project") or "").rstrip("/")).lower()
+    return {name for name in (bundle, bundle.rsplit(".", 1)[-1], (session.get("appName") or "").lower(),
+                              (session.get("projectName") or "").lower(), project) if name}
+
+
 def resolve(app):
     sessions = live_sessions()
     if not app:
@@ -775,9 +788,7 @@ def resolve(app):
             # endpoint is called. Listing apps never uses this path.
             recorded = [s for s in session_records()
                         if (s.get("device") or "").lower() == device
-                        and wanted in {(s.get("bundleId") or "").lower(),
-                                       (s.get("appName") or "").lower(),
-                                       (s.get("bundleId") or "").lower().rsplit(".", 1)[-1]}
+                        and wanted in identities(s)
                         and s.get("token") and s.get("url")]
             if recorded:
                 sessions = [recorded[-1]]
@@ -789,15 +800,10 @@ def resolve(app):
         # Bonjour may see other apps on this device but omit this target. Use
         # its private launch record as a candidate; verified() authenticates
         # the token and confirms the bundle before the request proceeds.
-        if not any(wanted in {(s.get("bundleId") or "").lower(),
-                              (s.get("appName") or "").lower(),
-                              (s.get("bundleId") or "").lower().rsplit(".", 1)[-1]}
-                   for s in sessions):
+        if not any(wanted in identities(s) for s in sessions):
             recorded = [s for s in session_records()
                         if (s.get("device") or "").lower() == device
-                        and wanted in {(s.get("bundleId") or "").lower(),
-                                       (s.get("appName") or "").lower(),
-                                       (s.get("bundleId") or "").lower().rsplit(".", 1)[-1]}
+                        and wanted in identities(s)
                         and s.get("token") and s.get("url")]
             if recorded:
                 sessions.append(recorded[-1])
@@ -806,12 +812,8 @@ def resolve(app):
                         "open a dev build signed by build-and-sign on a device on this network, or launch one "
                         "with `build-and-sign --run --mcp` (from the app's repo), then call `apps`", "not-running")
 
-    def keys(session):
-        bundle = (session.get("bundleId") or "").lower()
-        return {bundle, (session.get("appName") or "").lower(), bundle.rsplit(".", 1)[-1]}
-
-    exact = [s for s in sessions if wanted in keys(s)]
-    matches = exact or [s for s in sessions if any(wanted in key for key in keys(s) if key)]
+    exact = [s for s in sessions if wanted in identities(s)]
+    matches = exact or [s for s in sessions if any(wanted in key for key in identities(s))]
     if len(matches) > 1:
         # A dev build and a pairing with the same app: the dev build has the log and live patching.
         launched = [m for m in matches if m.get("source") != "paired"]
