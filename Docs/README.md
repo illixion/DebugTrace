@@ -13,6 +13,7 @@ working in another repo can read just the page it needs.
 | Find out what a broken app looks like and holds | [inspecting-a-running-app.md](inspecting-a-running-app.md) |
 | Edit code in a running app (`inject`) and refresh SwiftUI | [live-patching.md](live-patching.md) |
 | Let a person tune values by feel (sliders on the Apparition Store page, agent-built panels) | [tuning.md](tuning.md) |
+| Know how to build and reach debug endpoints with or without Apparition (the flow every app's CLAUDE.md summarises) | [apparition-or-plain.md](apparition-or-plain.md) |
 | Understand the debug trace zip and its wire formats | [traces.md](traces.md) |
 | Know why it is a separate package, its threading rules, who uses it | [design.md](design.md) |
 

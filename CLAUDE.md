@@ -37,6 +37,7 @@ Tests: `Tests/DebugLogTests` (also run on Linux), `Tests/DebugTraceTests`, `…S
 | When the server runs, tokens, approval, Bonjour, the Mac's local socket, transports, public builds, confidential profile | [server-and-security.md](Docs/server-and-security.md) |
 | `_screenshot`, `_screen` and the other ways to inspect a broken app | [inspecting-a-running-app.md](Docs/inspecting-a-running-app.md) |
 | `inject`, the rewriter, SwiftUI refresh | [live-patching.md](Docs/live-patching.md) |
+| Build and debug with or without Apparition (the flow in every app's CLAUDE.md) | [apparition-or-plain.md](Docs/apparition-or-plain.md) |
 | Trace layout, signing, upload | [traces.md](Docs/traces.md) |
 | Why a separate package, isolation, consumers | [design.md](Docs/design.md) |
 
