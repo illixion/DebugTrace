@@ -70,7 +70,9 @@ launch started a server for keeps that one.
   `devicectl --console` process as liveness. `bas` reads the port from the server's
   `listening on port N` line and finds a reachable host: the device name lowercased first
   (its tailnet name, `avp`), then the CoreDevice tunnel address. A record wins over the same
-  app's Bonjour advertisement, since it also has the console log.
+  app's Bonjour advertisement, since it also has the console log; if the app's listener later
+  restarts on a different port while the console streamer is still alive, the record adopts the
+  live Bonjour address (same bundle, device and `keyId`) and switches to signed requests for it.
 - **One MCP entry for every agent.** `apps` runs `Tools/debugtrace-mcp`, a stdio server with no
   dependencies, registered at Claude Code user scope and copied to Codex and Copilot by
   `agents-sync`. It reads records and browses on each call (cached 5 s), and checks `_info` so

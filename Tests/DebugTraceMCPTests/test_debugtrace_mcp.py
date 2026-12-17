@@ -348,6 +348,48 @@ class Discovery(unittest.TestCase):
         finally:
             mcp.session_records, mcp.recent_discoveries = saved
 
+    def test_live_session_record_follows_bonjour_when_listener_restarts_on_a_new_port(self):
+        saved = (mcp.session_records, mcp.recent_discoveries)
+        try:
+            mcp.session_records = lambda: [{
+                "appName": "Longwave", "bundleId": "pro.longwave.app", "device": "AVP",
+                "keyId": "k-build-1", "url": "http://avp:8643", "consoleLog": "/tmp/avp.log",
+                "projectRoot": "/Users/x/Projects/Longwave", "startedAt": "2026-12-17T15:13:21+00:00",
+                "token": "tok",
+            }]
+            mcp.recent_discoveries = lambda: [{
+                "appName": "Longwave", "bundleId": "pro.longwave.app", "device": "AVP",
+                "keyId": "k-build-1", "build": "d10722a8", "url": "http://avp:8644",
+                "source": "bonjour", "attachable": True, "proof": True, "token": "tok",
+            }]
+            sessions = mcp.all_sessions()
+            self.assertEqual(len(sessions), 1)
+            session, = sessions
+            self.assertEqual(session["url"], "http://avp:8644")
+            self.assertTrue(session.get("proof"))
+            self.assertEqual(session["consoleLog"], "/tmp/avp.log")
+            self.assertEqual(session["projectRoot"], "/Users/x/Projects/Longwave")
+            self.assertEqual(session["build"], "d10722a8")
+        finally:
+            mcp.session_records, mcp.recent_discoveries = saved
+
+    def test_same_bundle_and_port_on_two_devices_are_both_listed(self):
+        saved = (mcp.session_records, mcp.recent_discoveries)
+        try:
+            mcp.session_records = lambda: [{
+                "appName": "Hypnos", "bundleId": "pro.example.hypnos", "device": "AVP",
+                "keyId": "k-avp", "url": "http://avp:8643", "consoleLog": "/tmp/avp.log",
+            }]
+            mcp.recent_discoveries = lambda: [{
+                "appName": "Hypnos", "bundleId": "pro.example.hypnos", "device": "ixPhone",
+                "keyId": "k-phone", "url": "http://ixphone:8643", "source": "bonjour",
+                "attachable": True, "proof": True,
+            }]
+            sessions = mcp.all_sessions()
+            self.assertEqual([s["device"] for s in sessions], ["AVP", "ixPhone"])
+        finally:
+            mcp.session_records, mcp.recent_discoveries = saved
+
     def test_an_apparition_console_counts_as_a_live_streamer(self):
         import subprocess
         # `sh -c CMD NAME` shows NAME in its command line (`; :` keeps sh from exec-ing sleep).

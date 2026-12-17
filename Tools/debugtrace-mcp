@@ -579,6 +579,18 @@ def _port(url):
     return url.rsplit(":", 1)[-1].rstrip("/")
 
 
+def _session_key(session):
+    return (session.get("bundleId"), str(session.get("device") or "").casefold(), _port(session.get("url", "")))
+
+
+def _same_build(record, found):
+    return (record.get("bundleId") == found.get("bundleId")
+            and str(record.get("device") or "").casefold()
+                == str(found.get("device") or "").casefold()
+            and bool(record.get("keyId"))
+            and record.get("keyId") == found.get("keyId"))
+
+
 def all_sessions():
     """Live console records plus Bonjour finds, recovering dead-console
     metadata only when the exact recorded build is still advertising."""
@@ -587,30 +599,46 @@ def all_sessions():
     inactive = [s for s in records if s.get("_consoleEnded")]
     local = local_sessions()
     sessions += local
-    seen = {(s.get("bundleId"), _port(s.get("url", ""))) for s in sessions}
+    seen = {_session_key(s) for s in sessions}
     # A Mac app widened to the network also advertises: its socket is the better way in.
     local_keys = {s.get("keyId") for s in local if s.get("keyId")}
     for found in recent_discoveries():
         if found.get("keyId") in local_keys:
             continue
-        if (found.get("bundleId"), _port(found["url"])) not in seen:
-            # A dead devicectl streamer is not proof that its app stopped.
-            # Only restore its project/inject paths when the signed build key
-            # id, bundle and device all match the current Bonjour service.
-            recovered = next((record for record in inactive
-                              if record.get("bundleId") == found.get("bundleId")
-                              and str(record.get("device") or "").casefold()
-                                  == str(found.get("device") or "").casefold()
-                              and record.get("keyId")
-                              and record.get("keyId") == found.get("keyId")), None)
-            if recovered:
-                merged = dict(found)
-                for key in ("projectRoot", "injectDir", "consoleLog", "startedAt", "_path"):
-                    if recovered.get(key) is not None:
-                        merged[key] = recovered[key]
-                sessions.append(merged)
-            else:
-                sessions.append(found)
+        if _session_key(found) in seen:
+            continue
+        # When an app's NWListener restarts on a new port (e.g. after a
+        # DefunctConnection across suspension) while its console streamer is
+        # still alive, update the live launch record's URL to the live Bonjour
+        # port instead of listing the same app twice. Keep signed-request auth
+        # because the new address came from Bonjour.
+        moved = next((i for i, s in enumerate(sessions)
+                      if s.get("source") != "local" and _same_build(s, found)), None)
+        if moved is not None:
+            if found.get("attachable"):
+                merged = dict(sessions[moved])
+                merged["url"] = found["url"]
+                if found.get("proof"):
+                    merged["proof"] = True
+                if found.get("build") and not merged.get("build"):
+                    merged["build"] = found["build"]
+                if found.get("token") and not merged.get("token"):
+                    merged["token"] = found["token"]
+                sessions[moved] = merged
+                seen.add(_session_key(merged))
+            continue
+        # A dead devicectl streamer is not proof that its app stopped.
+        # Only restore its project/inject paths when the signed build key
+        # id, bundle and device all match the current Bonjour service.
+        recovered = next((record for record in inactive if _same_build(record, found)), None)
+        if recovered:
+            merged = dict(found)
+            for key in ("projectRoot", "injectDir", "consoleLog", "startedAt", "_path"):
+                if recovered.get(key) is not None:
+                    merged[key] = recovered[key]
+            sessions.append(merged)
+        else:
+            sessions.append(found)
     return sessions + paired_sessions()
 
 
