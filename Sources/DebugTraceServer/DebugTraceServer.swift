@@ -503,9 +503,11 @@ public final class DebugTraceServer {
         return port ?? transportPorts.values.min() ?? 0
     }
 
-    private func listenPlain() async throws {
+    /// Starts the plain-HTTP listener on the first free port of the range,
+    /// or on `only` and nowhere else.
+    private func listenPlain(only: UInt16? = nil) async throws {
         if listener != nil { return }
-        let candidates = (lastPort.map { [$0] } ?? []) + configuration.ports.filter { $0 != lastPort }
+        let candidates = only.map { [$0] } ?? (lastPort.map { [$0] } ?? []) + configuration.ports.filter { $0 != lastPort }
         for candidate in candidates {
             do {
                 let parameters = NWParameters.tcp
@@ -537,6 +539,7 @@ public final class DebugTraceServer {
                 throw error
             }
         }
+        if only != nil { throw NWError.posix(.EADDRINUSE) }
         let range = "\(configuration.ports.lowerBound)-\(configuration.ports.upperBound)"
         log.error("failed to start: every port in \(range, privacy: .public) is in use")
         throw DebugError(.unavailable, "every port in \(range) is in use",
@@ -672,34 +675,57 @@ public final class DebugTraceServer {
     }
 
     /// A running listener failed or was cancelled behind our back: log why
-    /// and listen again, on the same port if it is still free. A deliberate
-    /// `stop()` has already cleared the listener, so it is left alone.
+    /// and listen again on the same port. A deliberate `stop()` has already
+    /// cleared the listener, so it is left alone.
+    ///
+    /// The port is what clients hold (the launch record, an MCP session), so
+    /// the dead socket is waited out and the same port tried for a few
+    /// seconds before any other: restarting a second after a bare `cancel()`
+    /// found it still bound and moved to the next free one (8642 → 8644 after
+    /// a suspension's `DefunctConnection`, 2026-12-20), and the client's next
+    /// call was reset.
     private func listenerDied(_ dead: NWListener, _ state: NWListener.State, transport name: String?) {
         if let name {
             guard transportListeners[name]?.listener === dead else { return }
             log.error("transport \(name, privacy: .public) on port \(self.transportListeners[name]?.port ?? 0, privacy: .public) stopped: \(String(describing: state), privacy: .public); restarting")
-            dead.cancel()
             transportListeners[name]?.listener = nil
             transportListeners[name]?.port = nil
         } else {
             guard listener === dead else { return }
             log.error("listener on port \(self.port ?? 0, privacy: .public) stopped: \(String(describing: state), privacy: .public); restarting")
-            dead.cancel()
             listener = nil
             port = nil
         }
         Task {
-            try? await Task.sleep(for: .seconds(1))
-            if let name {
-                guard !stopped, transportListeners[name] != nil, transportListeners[name]?.listener == nil,
-                      let transport = configuration.transports.first(where: { $0.name == name }) else { return }
-                try? await listen(transport)
-            } else {
-                guard listener == nil, !stopped else { return }
-                try? await listenPlain()
+            await closed(dead)
+            let transport = name.flatMap { name in configuration.transports.first { $0.name == name } }
+            let needed: () -> Bool = {
+                guard !self.stopped else { return false }
+                guard let name else { return self.listener == nil }
+                return self.transportListeners[name] != nil && self.transportListeners[name]?.listener == nil
             }
+            let samePort = name.map { transportListeners[$0]?.lastPort } ?? lastPort
+            if let samePort {
+                for attempt in 0..<Self.samePortAttempts {
+                    if attempt > 0 { try? await Task.sleep(for: .seconds(1)) }
+                    guard needed() else { return }
+                    do {
+                        if let transport { try await listen(transport, only: samePort) } else { try await listenPlain(only: samePort) }
+                        return
+                    } catch {
+                        continue
+                    }
+                }
+                log.error("port \(samePort, privacy: .public) still taken after \(Self.samePortAttempts, privacy: .public) tries; moving to another")
+            }
+            guard needed() else { return }
+            if let transport { try? await listen(transport) } else { try? await listenPlain() }
         }
     }
+
+    /// How many times (a second apart) a restart tries the port it had before
+    /// taking another.
+    static let samePortAttempts = 5
 
     /// Fire-and-forget start for call sites that are not async.
     public func startInBackground() {
