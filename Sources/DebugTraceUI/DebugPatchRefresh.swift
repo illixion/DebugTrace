@@ -80,10 +80,16 @@ private struct DebugReopenWindowOnPatch: ViewModifier {
     @Environment(\.dismiss) private var dismiss
 
     func body(content: Content) -> some View {
-        content.onChange(of: observer.generation) {
-            openWindow(id: id)
-            dismiss()
+        if #available(iOS 17, macOS 14, visionOS 1, *) {
+            content.onChange(of: observer.generation) { reopen() }
+        } else {
+            content.onChange(of: observer.generation) { _ in reopen() }
         }
+    }
+
+    private func reopen() {
+        openWindow(id: id)
+        dismiss()
     }
 }
 #endif

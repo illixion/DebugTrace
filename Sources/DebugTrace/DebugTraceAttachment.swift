@@ -44,6 +44,7 @@ public enum DebugTraceAttachment {
 extension DebugTrace {
     /// Encrypts a sealed trace to `recipient` and writes it beside the zip as
     /// `<name>.trace.zip` (`DebugTraceAttachment`): the file a person attaches to a public issue.
+    @available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *)
     public static func encryptedAttachment(_ archive: DebugTraceArchive, to recipient: DebugTraceRecipient) throws -> URL {
         let sealed = try DebugTraceEncryption.encrypt(try Data(contentsOf: archive.url), to: recipient)
         let base = archive.url.deletingPathExtension().lastPathComponent

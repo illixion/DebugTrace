@@ -115,7 +115,23 @@ public enum DebugTunables {
 
     /// Bumped on the main actor whenever a tunable changes. Read it in a SwiftUI `body` (or
     /// anything tracked by Observation) so the view re-renders when someone tunes.
-    @MainActor public static var revision: Int { DebugTunablesRevision.shared.value }
+    /// Below iOS 17 it still counts, but a view reading it is not re-rendered.
+    @MainActor public static var revision: Int {
+        if #available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *) {
+            return DebugTunablesRevision.shared.value
+        }
+        return revisionWithoutObservation
+    }
+
+    @MainActor static var revisionWithoutObservation = 0
+
+    @MainActor static func bumpRevision() {
+        if #available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *) {
+            DebugTunablesRevision.shared.value &+= 1
+        } else {
+            revisionWithoutObservation &+= 1
+        }
+    }
 
     static let store = Store()
 
@@ -203,7 +219,7 @@ public enum DebugTunables {
             guard !keys.isEmpty else { return }
             lock.lock(); let observers = self.observers; lock.unlock()
             Task { @MainActor in
-                DebugTunablesRevision.shared.value &+= 1
+                DebugTunables.bumpRevision()
                 for key in keys { for observer in observers { observer(key) } }
             }
         }
@@ -268,6 +284,7 @@ public enum DebugTunables {
     }
 }
 
+@available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *)
 @MainActor
 @Observable
 final class DebugTunablesRevision {

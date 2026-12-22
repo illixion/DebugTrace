@@ -60,16 +60,16 @@ struct DebugTraceTextView: View {
         Group {
             if let text {
                 let shown = text.matches(query)
-                ScrollView {
+                DebugTraceTextScroll(opensAt: file.opensAtEnd && !searching ? shown.last?.id : nil) {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(shown) { line in
                             DebugTraceLineRow(line: line, query: query, widestNumber: text.lines.last?.number ?? 1)
+                                .id(line.id)
                         }
                     }
                     .padding(.horizontal)
                     .padding(.vertical, 8)
                 }
-                .defaultScrollAnchor(file.opensAtEnd && !searching ? .bottom : .top)
                 // Search results start at their top, the file itself where it opens.
                 .id(searching)
                 .safeAreaInset(edge: .top, spacing: 0) { status(text, shown: shown.count) }
@@ -120,6 +120,26 @@ struct DebugTraceTextView: View {
         #else
         .background(.bar)
         #endif
+    }
+}
+
+/// A scroll view that opens at the line `opensAt`, the file's last, else at its
+/// top. Below iOS 17 there is no scroll anchor, so it scrolls there once.
+private struct DebugTraceTextScroll<ID: Hashable, Content: View>: View {
+    let opensAt: ID?
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if #available(iOS 17, tvOS 17, macOS 14, visionOS 1, *) {
+            ScrollView { content }.defaultScrollAnchor(opensAt == nil ? .top : .bottom)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView { content }
+                    .onAppear {
+                        if let opensAt { proxy.scrollTo(opensAt, anchor: .bottom) }
+                    }
+            }
+        }
     }
 }
 

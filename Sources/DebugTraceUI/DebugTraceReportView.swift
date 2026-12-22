@@ -56,7 +56,7 @@ public struct DebugTraceReportView: View {
 
     private let configuration: DebugTraceReportConfiguration
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: DebugTraceDraft
+    @StateObject private var draft: DebugTraceDraft
     @State private var format: Format
     @State private var prepared: Prepared?
     @State private var failure: String?
@@ -69,7 +69,7 @@ public struct DebugTraceReportView: View {
     public init(configuration: DebugTraceReportConfiguration, surface: DebugSurface = .shared,
                 initialCrashID: String? = nil) {
         self.configuration = configuration
-        _draft = State(initialValue: DebugTraceDraft(surface: surface, options: .report,
+        _draft = StateObject(wrappedValue: DebugTraceDraft(surface: surface, options: .report,
                                                      initialCrashID: initialCrashID))
         _format = State(initialValue: configuration.recipient == nil ? .plain : .encrypted)
     }
@@ -400,6 +400,12 @@ public struct DebugTraceReportView: View {
             let archive = try draft.seal()
             #if !os(tvOS)
             if format == .encrypted, let recipient = configuration.recipient {
+                // No HPKE below iOS 17. Say so rather than write a readable file
+                // that was asked to be encrypted.
+                guard #available(iOS 17, macOS 14, visionOS 1, *) else {
+                    failure = "An encrypted report needs iOS 17 or later. Choose the unencrypted one, and send it privately."
+                    return
+                }
                 // Wrapped in a zip: GitHub won't take a .trace file on an issue.
                 let url = try DebugTrace.encryptedAttachment(archive, to: recipient)
                 let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? archive.bytes

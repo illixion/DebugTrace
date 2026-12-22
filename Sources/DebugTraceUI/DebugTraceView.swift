@@ -33,14 +33,14 @@ public struct DebugTraceView: View {
     }
 
     @Environment(\.dismiss) private var dismiss
-    @State private var draft: DebugTraceDraft
+    @StateObject private var draft: DebugTraceDraft
     @State private var send: SendState = .none
     @State private var confirmingDiscard = false
     @State private var diagnosticUploading = false
     @State private var failedDiagnosticError: String?
 
     public init(surface: DebugSurface = .shared) {
-        _draft = State(initialValue: DebugTraceDraft(surface: surface, options: .standard))
+        _draft = StateObject(wrappedValue: DebugTraceDraft(surface: surface, options: .standard))
     }
 
     public var body: some View {

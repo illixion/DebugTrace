@@ -6,7 +6,7 @@ step 3 of [integration.md](integration.md#3-switch-logging-to-debuglogger).
 ## The facility: `DebugLog`
 
 Logging is its own product, **`DebugLog`**, with no dependencies (Foundation and os only; it
-builds and tests on Linux, and has DebugTrace's floor: iOS 17, tvOS 17, visionOS 1, macOS 14).
+builds and tests on Linux, and has DebugTrace's floor: iOS 16, tvOS 17, visionOS 1, macOS 14).
 `DebugTrace` re-exports it (`@_exported import`), so `import DebugTrace` still gives every name
 an app uses and nothing at a call site changed.
 

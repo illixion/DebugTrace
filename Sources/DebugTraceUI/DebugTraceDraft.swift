@@ -1,6 +1,6 @@
 import DebugTrace
 import Foundation
-import Observation
+import Combine
 
 /// A trace being put together in a sheet: gathered once when the sheet opens,
 /// then narrowed by the person (categories unticked, files removed, a note
@@ -11,30 +11,31 @@ import Observation
 /// changes under them. What is unticked or removed is simply not in `stage`,
 /// which is the only thing `seal()` writes: gathering reads files that are on
 /// the device anyway, and nothing leaves it before the person sends the trace.
+/// An `ObservableObject` rather than `@Observable`: the sheet uploads a trace from
+/// iOS 16 devices too, and they have no Observation.
 @MainActor
-@Observable
-final class DebugTraceDraft {
+final class DebugTraceDraft: ObservableObject {
     enum Phase: Equatable {
         case capturing
         case ready
         case failed(String)
     }
 
-    private(set) var phase: Phase = .capturing
+    @Published private(set) var phase: Phase = .capturing
     /// What would be sealed right now. Nil until the first capture finishes.
-    private(set) var stage: DebugTraceStage?
+    @Published private(set) var stage: DebugTraceStage?
     /// The sealed archive of `stage`, until anything about it changes.
-    private(set) var sealed: DebugTraceArchive?
-    private(set) var included: Set<DebugTraceCategory>
+    @Published private(set) var sealed: DebugTraceArchive?
+    @Published private(set) var included: Set<DebugTraceCategory>
     /// Files the person took out one by one, in that order.
-    private(set) var removedPaths: [String] = []
+    @Published private(set) var removedPaths: [String] = []
     /// The reporter's note, as typed. `stage` carries it from the next keystroke.
-    private(set) var note = ""
+    @Published private(set) var note = ""
 
     let surface: DebugSurface
-    @ObservationIgnored private let options: DebugTraceCaptureOptions
-    @ObservationIgnored private let initialCrashID: String?
-    @ObservationIgnored private var gathered: DebugTraceStage?
+    private let options: DebugTraceCaptureOptions
+    private let initialCrashID: String?
+    private var gathered: DebugTraceStage?
 
     init(surface: DebugSurface, options: DebugTraceCaptureOptions, initialCrashID: String? = nil) {
         self.surface = surface

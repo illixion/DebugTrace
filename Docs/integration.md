@@ -8,7 +8,10 @@ page (see [delegating-an-integration.md](delegating-an-integration.md)).
 models and `curl` can query on development builds, a debug trace the user can send, and (with
 `--inject`) live code patching. Nothing listens in an App Store or TestFlight build.
 
-**Platforms:** iOS 17, tvOS 17, visionOS 1, macOS 14. watchOS is not declared.
+**Platforms:** iOS 16, tvOS 17, visionOS 1, macOS 14. watchOS is not declared. On iOS 16
+(RegentChat): no encrypted `.trace` reports (CryptoKit's HPKE is iOS 17, and there is no weaker
+substitute), the approval prompt is a system alert rather than `DebugApprovalWindow`, and
+`DebugTunables.revision` does not re-render views. Traces, upload and the server work.
 
 ## 1. Link the package
 

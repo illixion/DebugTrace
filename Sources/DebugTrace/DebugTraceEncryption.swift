@@ -50,13 +50,17 @@ public enum DebugTraceEncryption {
     static let magic = Data("DTRCHPKE".utf8)
     static let version: UInt8 = 1
     static let info = Data("debugtrace/hpke/1".utf8)
-    static let ciphersuite = HPKE.Ciphersuite.Curve25519_SHA256_ChachaPoly
+    @available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *)
+    static var ciphersuite: HPKE.Ciphersuite { .Curve25519_SHA256_ChachaPoly }
 
     /// First 8 bytes of SHA-256 over the raw public key, in hex.
     public static func keyId(for publicKey: Curve25519.KeyAgreement.PublicKey) -> String {
         SHA256.hash(data: publicKey.rawRepresentation).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Needs CryptoKit's HPKE, so iOS 17. Below it there is no encrypted trace,
+    /// never a weaker one.
+    @available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *)
     public static func encrypt(_ plaintext: Data, to recipient: DebugTraceRecipient) throws -> Data {
         var sender = try HPKE.Sender(recipientKey: recipient.publicKey, ciphersuite: ciphersuite, info: info)
         let keyId = Data(recipient.keyId.utf8)
@@ -103,6 +107,7 @@ public enum DebugTraceEncryption {
                         header: Data(bytes[0..<offset]), ciphertext: Data(bytes[offset...]))
     }
 
+    @available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *)
     public static func decrypt(_ data: Data, with privateKey: Curve25519.KeyAgreement.PrivateKey) throws -> Data {
         let envelope = try envelope(data)
         let ours = keyId(for: privateKey.publicKey)
@@ -122,6 +127,7 @@ public enum DebugTraceEncryption {
 }
 
 extension DebugTrace {
+    @available(iOS 17, tvOS 17, macOS 14, visionOS 1, watchOS 10, *)
     /// Encrypts a sealed trace to `recipient` and writes it beside the zip as
     /// `<name>.trace`, the file a person attaches to a public issue.
     public static func encrypt(_ archive: DebugTraceArchive, to recipient: DebugTraceRecipient) throws -> URL {

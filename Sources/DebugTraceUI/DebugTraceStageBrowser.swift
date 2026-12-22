@@ -193,7 +193,7 @@ struct DebugTraceFileRow: View {
 /// The checkboxes for what a trace carries. Each says how much it would add,
 /// and one with nothing behind it can't be ticked.
 struct DebugTraceCategoryToggles: View {
-    let draft: DebugTraceDraft
+    @ObservedObject var draft: DebugTraceDraft
 
     var body: some View {
         ForEach(DebugTraceCategory.allCases) { category in
@@ -220,7 +220,7 @@ struct DebugTraceCategoryToggles: View {
 /// The contents of a draft: the browser over what would be sealed, the total,
 /// and a way to put back files that were taken out.
 struct DebugTraceDraftContents<Extra: View>: View {
-    let draft: DebugTraceDraft
+    @ObservedObject var draft: DebugTraceDraft
     let stage: DebugTraceStage
     @ViewBuilder let extra: () -> Extra
 
