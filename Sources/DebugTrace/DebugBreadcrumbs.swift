@@ -166,6 +166,8 @@ public final class DebugBreadcrumbs: @unchecked Sendable {
         handle = nil
         try? FileManager.default.removeItem(at: previous)
         try? FileManager.default.moveItem(at: current, to: previous)
+        // On tvOS this is under Caches, which can be removed while the app runs.
+        try? FileManager.default.createDirectory(at: current.deletingLastPathComponent(), withIntermediateDirectories: true)
         FileManager.default.createFile(atPath: current.path, contents: nil)
         handle = try? FileHandle(forWritingTo: current)
         fileBytes = 0
